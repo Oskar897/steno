@@ -74,6 +74,7 @@ from steno.diarize import (
     extract_stream,
     resolve,
 )
+from steno.language import DEFAULT_MODE, LanguageTimeline, mode_of
 from steno.profiles import ProfileStore, SessionWindows, now_iso
 from steno.segmentation import SAMPLE_RATE
 from steno.speakers import ProfileMatcher
@@ -442,6 +443,8 @@ def longform_lines(
         _say(progress, label, 0, int(len(audio[name]) / SAMPLE_RATE))
         try:
             extra = {"detect_english": True} if detect_english else {}
+            if getattr(transcriber, "routes_language", False):  # decode by language and time
+                extra["start_s"] = origins.get(name, 0.0)
             segs, lang = fn(audio[name], batch_size=batch_size, beam_size=beam_size,
                             progress=tick, **extra)
         except Exception:
@@ -780,8 +783,10 @@ def finalize_session(
     ]
     redone = 0
     report: LongformReport | None = None
+    timeline = LanguageTimeline.from_meta(meta, default=mode_of(cfg.asr.language) or DEFAULT_MODE)
     if mode == "longform":
-        transcriber = (deps.transcriber_factory or _default_transcriber(cfg, longform=True))()
+        transcriber = (deps.transcriber_factory
+                       or _default_transcriber(cfg, timeline, meta, longform=True))()
         _load(transcriber, cfg.post.asr_model)
         lines, report = longform_lines(
             audio, origins, lines, transcriber,
@@ -791,7 +796,7 @@ def finalize_session(
         )
         redone = report.lines
     elif flagged:
-        transcriber = (deps.transcriber_factory or _default_transcriber(cfg))()
+        transcriber = (deps.transcriber_factory or _default_transcriber(cfg, timeline, meta))()
         _load(transcriber, cfg.post.asr_model)
         for n, i in enumerate(flagged):
             _say(progress, "transcribing", n, len(flagged))
@@ -801,7 +806,8 @@ def finalize_session(
             a1 = ln.t_end - off + REASR_PAD_S
             clip = audio[ln.source][int(a0 * SAMPLE_RATE) : int(a1 * SAMPLE_RATE)]
             try:
-                res = _transcribe_clip(transcriber, clip, cfg.post.asr_beam_size)
+                res = _transcribe_clip(transcriber, clip, cfg.post.asr_beam_size,
+                                       at=ln.t_start)
             except Exception:
                 log.exception("Re-transcription failed for line %d", ln.seq)
                 continue
@@ -890,14 +896,23 @@ def _load_incremental(session_dir: Path) -> list[StreamStats] | None:
         return None
 
 
-def _default_transcriber(cfg: Config, *, longform: bool = False):
-    """The ``[post] asr_model`` backend with the ``[asr]`` language and initial prompt."""
+def _default_transcriber(cfg: Config, timeline: LanguageTimeline, meta: dict[str, Any], *,
+                         longform: bool = False):
+    """The re-transcription backend: ``[post] asr_model`` / ``english_model`` by the meeting's
+    language timeline (a session of a legacy single language, ``session.json`` ``language`` not
+    a mode, keeps the one ``[post] asr_model`` with that language)."""
 
     def make():
         from steno.asr import create_transcriber
+        from steno.language import create_router
 
         beam = cfg.post.longform_beam_size if longform else cfg.post.asr_beam_size
-        return create_transcriber(replace(cfg.asr, model=cfg.post.asr_model, beam_size=beam))
+        legacy = meta.get("language")
+        if isinstance(legacy, str) and legacy and mode_of(legacy) is None:
+            return create_transcriber(
+                replace(cfg.asr, model=cfg.post.asr_model, language=legacy, beam_size=beam))
+        return create_router(cfg.asr, timeline, sv_model=cfg.post.asr_model,
+                             en_model=cfg.post.english_model, beam_size=beam)
 
     return make
 
@@ -913,11 +928,13 @@ def _load(transcriber, model: str) -> None:
         ) from exc
 
 
-def _transcribe_clip(transcriber, clip: np.ndarray, beam_size: int) -> AsrResult:
+def _transcribe_clip(transcriber, clip: np.ndarray, beam_size: int,
+                     at: float | None = None) -> AsrResult:
+    route = {"at": at} if getattr(transcriber, "routes_language", False) else {}
     detailed = getattr(transcriber, "transcribe_detailed", None)
     if detailed is not None:
-        return detailed(clip, beam_size=beam_size)
-    text, lang, words = transcriber.transcribe_words(clip)
+        return detailed(clip, beam_size=beam_size, **route)
+    text, lang, words = transcriber.transcribe_words(clip, **route)
     return AsrResult(text, lang, list(words))
 
 

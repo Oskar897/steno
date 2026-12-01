@@ -127,6 +127,14 @@ class WhisperTranscriber:
         text = " ".join(s.text.strip() for s in segments).strip()
         return text, info.language or (self._language or "")
 
+    def detect_language(self, audio: np.ndarray) -> dict[str, float]:
+        """Language probabilities (``{"sv": 0.93, "en": 0.02, ...}``) of the first 30 s of
+        ``audio``; one encoder pass of this model. Needs a multilingual model."""
+        self.load()
+        assert self._model is not None
+        _, _, probs = self._model.detect_language(np.asarray(audio, dtype=np.float32))
+        return {str(code): float(p) for code, p in probs}
+
     def transcribe_words(self, audio: np.ndarray) -> tuple[str, str, list[Word]]:
         """Like ``transcribe`` plus word timestamps (seconds from the start of ``audio``)."""
         res = self.transcribe_detailed(audio)
@@ -251,6 +259,16 @@ NORDIC = ("sv", "no", "nn", "da", "is")
 MIN_ENGLISH = 0.5
 
 
+def pick_sv_en(probs: dict[str, float]) -> tuple[str, float]:
+    """``("en", p)`` when English is likely and beats the Nordic languages together, else
+    ``("sv", p_nordic)``: a Swedish chunk detected as Icelandic is still Swedish."""
+    p_en = float(probs.get("en", 0.0))
+    p_nordic = sum(float(probs.get(code, 0.0)) for code in NORDIC)
+    if p_en >= MIN_ENGLISH and p_en > p_nordic:
+        return "en", p_en
+    return "sv", p_nordic
+
+
 class SvEnLanguage:
     """Wraps a CTranslate2 Whisper model so that language detection only picks sv or en.
 
@@ -264,11 +282,8 @@ class SvEnLanguage:
     def detect_language(self, *args, **kwargs):
         out = []
         for probs in self._inner.detect_language(*args, **kwargs):
-            p = {tok.strip("<|>"): float(v) for tok, v in probs}
-            p_en = p.get("en", 0.0)
-            p_nordic = sum(p.get(code, 0.0) for code in NORDIC)
-            english = p_en >= MIN_ENGLISH and p_en > p_nordic
-            out.append([("<|en|>", p_en)] if english else [("<|sv|>", p_nordic)])
+            lang, p = pick_sv_en({tok.strip("<|>"): float(v) for tok, v in probs})
+            out.append([(f"<|{lang}|>", p)])
         return out
 
     def __getattr__(self, name: str):

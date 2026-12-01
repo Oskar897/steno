@@ -13,7 +13,7 @@ A map for working on the app (`steno app`). User-facing docs: [README](../README
 | Jobs | `src/steno/ui/jobs.py` | One background job at a time (finalize, clean, summary, todo, and `auto`: the after-meeting chain from Settings). |
 | Projects | `src/steno/projects.py` | Registry (`<data dir>/projects.json`): projects are labels (optional linked folder, archived flag); subfolders are any folder on disk, meetings get `<subfolder folder>/<YYYY-MM-DD title>/`; meetings without a subfolder stay in Steno only. See [formats](formats.md). |
 | Mini strip | `src/steno/ui/window.py` (`MiniBridge`, `watch_mini`, `prepare_mini`, `save/restore_mini_place`), `src/steno/ui/static/mini.*` | Second pywebview window (196x34, frameless, always on top, no focus steal) made hidden at start. `watch_mini` polls the recorder: shown while `starting`/`recording`, except when the main window is the foreground window, after x (`MiniBridge.dismiss`, until the recording ends) or with `settings.mini_strip` off; hidden from `stopping` on. Page `/mini?token=` (own SSE stream): grip, dot (opens Steno), timer, level bars, Pause/Resume, Stop (also brings the main window forward), x. Dragging anywhere but a button moves it through `MiniBridge.drag_start/drag_to/drag_end` (Win32 `SetWindowPos`; pywebview's own drag region calls `SetWindowPos` with `None` and fails); the place is kept in `<data dir>/mini-strip.json` and used again if still on a screen. Excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`), rounded corners. |
-| Settings | `src/steno/settings.py` | `<data dir>/settings.json`: `auto_finalize` (on: finalize after every recording; the default `[post]` modes need no kept audio), `auto_title` (on: name untitled meetings, see "Automatic title"), `auto_clean`, `auto_summary`, `auto_todo` (off by default), `glossary`, `theme`, `transparent`, `mini_strip` (on). |
+| Settings | `src/steno/settings.py` | `<data dir>/settings.json`: `auto_finalize` (on: finalize after every recording; the default `[post]` modes need no kept audio), `auto_title` (on: name untitled meetings, see "Automatic title"), `auto_clean`, `auto_summary`, `auto_todo` (off by default), `glossary`, `theme`, `transparent`, `mini_strip` (on), `show_live_text` (on; off = draft lines are hidden while recording, see "Meeting language and live text"), `onboarded` (the first-run introduction has been shown; off until it is finished or skipped). |
 | Shortcuts | `src/steno/shortcuts.py` | `steno install-shortcuts`: Start menu and desktop `.lnk` running `pythonw -m steno.cli app`. The icon (`steno.ico`, 16-256 px: dark rounded tile, orange four-bar wave) is drawn in code with numpy, bars snapped to whole pixels at small sizes. The app rewrites it on each start and sets it as window/taskbar icon with its own AppUserModelID (`Steno.Desktop`), so it does not show as Python. |
 | Page | `src/steno/ui/static/` | `index.html`, `style.css`, `app.js`. Plain JS, no build step, no CDN, no web fonts, no inline scripts or styles (CSP). Only these three files are served (`STATIC_TYPES`). |
 
@@ -23,7 +23,7 @@ All JSON, all need the token header. Errors: `{"error": "..."}` with a 4xx/5xx s
 
 | Method | Path | |
 |---|---|---|
-| GET | `/api/status` | recorder (`state`, `paused`, `project`, levels, elapsed, speaker, backlog), running job, config summary |
+| GET | `/api/status` | recorder (`state`, `paused`, `project`, levels, elapsed, speaker, backlog, `language`, `language_loading`, `finishing`), running job, config summary (`languages`, `default_language`, `refine`) |
 | GET/POST/DELETE | `/api/projects`, `/api/projects/<id>` | list (with `inbox` count, `types` with `folder`/`missing`, `archived`, `all_meetings`) / new project `{name, folder?}` (older form `{path, name?, create?}` still works) / forget (files stay) |
 | POST | `/api/projects/<id>/update` `{name?, folder?, archived?}` | rename, link (`folder` path) or unlink (`folder: null`) a folder, archive or restore |
 | POST | `/api/projects/<id>/subfolders` `{folder, name?, create?}` | add a subfolder: an existing folder anywhere, or `create` a new folder `name` inside `folder`; one folder per subfolder |
@@ -34,13 +34,14 @@ All JSON, all need the token header. Errors: `{"error": "..."}` with a 4xx/5xx s
 | POST | `/api/projects/<id>/folder` `{folder}` | can the next recording go into this existing folder? `{folder, name, type, title}` or 400 with the reason (`projects.check_existing_folder`) |
 | POST | `/api/inbox/delete` | delete every inbox meeting the app shows (not the archived ones) |
 | GET | `/api/projects/<id>/meetings` | oldest first (`folder` empty = kept in Steno); id `inbox` = sessions that belong to no project |
-| POST | `/api/record/start` `{project?, type?, title?, folder?, mic, loopback, keep_audio, auto_title?, participants?, speakers?}`, `/api/record/pause`, `/resume`, `/stop` | `auto_title` defaults to the setting; the recorder snapshot carries it. `folder`: record into that existing meeting folder (its subfolder decides the type; the title defaults to the folder name without its date, so it is never auto-titled). `participants`: list of voice profile ids that exist (else 400), `speakers`: expected number of speakers (whole number 1-20, else 400); both go to `participants.json` of the new session (see "Participants") |
+| POST | `/api/record/start` `{project?, type?, title?, folder?, mic, loopback, keep_audio, auto_title?, participants?, guests?, speakers?, language?}`, `/api/record/pause`, `/resume`, `/stop` | `auto_title` defaults to the setting; the recorder snapshot carries it. `folder`: record into that existing meeting folder (its subfolder decides the type; the title defaults to the folder name without its date, so it is never auto-titled). `participants`: list of voice profile ids that exist (else 400), `guests`: names of people without a voice profile (a list of valid names, none may already be in People, else 400), `speakers`: expected number of speakers (whole number 1-20, else 400); all go to `participants.json` of the new session (see "Participants") |
+| POST | `/api/record/language` `{language}` | change the language of the meeting being recorded: `sv`, `en` or `auto` (400 for anything else, 409 when not recording or when the meeting's model cannot switch, i.e. a legacy `[asr] language = "de"`); `record/start` takes the same `language` (default: the dock's choice, else `[asr] language`). Applies to speech from now on; the other model loads in the background (`language_loading`). See "Meeting language and live text" |
 | POST | `/api/record/auto_title` `{enabled}` | switch the automatic title of the meeting being recorded (409 when not recording) |
 | GET | `/api/llm/status` (`?refresh=1`) | `{llm: {state, method, plan, detail, login_running}}`, see "AI status" |
 | POST | `/api/llm/login`, `/api/llm/install` | open `claude auth login` in a visible console / open the Claude Code install page in the default browser (a fixed address) |
-| GET | `/api/sessions/<id>` | segments (clean text when fresh, else final, else best live), speakers, title, project, summary/todo text, `participants` |
-| GET/POST | `/api/sessions/<id>/participants` | `{participants: {profiles: [ids], count}}`. POST `{profiles?, add?, remove?, count?}`: replace the list / add or remove one person (must exist, else 400) / set the expected number of speakers (`null` clears it); works while recording and afterwards; sends the SSE event `participants` |
-| GET/POST | `/api/sessions/<id>/profile-updates` | voice profile update after the meeting (see "Voice profile update"). GET: `{updates: [{id, name, samples, seconds}]}` (no biometric data; empty while recording). POST `{apply?, skip?}` (each a list of person ids or `"all"`): apply adds the pending samples to those profiles, skip discards them; both delete what they handled. Returns `{applied: {id: n}, updates: [...still pending]}`; 400 for no choice / a person in both lists, 409 while recording. `GET /api/sessions/<id>` carries the same list as `profile_updates` |
+| GET | `/api/sessions/<id>` | segments (clean text when fresh, else final, else best live; each has `refined`), speakers, title, project, summary/todo text, `participants`, `language` `{start, current, changes: [{t, language}]}` |
+| GET/POST | `/api/sessions/<id>/participants` | `{participants: {profiles: [ids], guests: [names], count}}`. POST `{profiles?, guests?, add?, remove?, add_guest?, remove_guest?, count?}`: replace the lists / add or remove one person (must exist, else 400) or guest (a valid name that is not in People, else 400) / set the expected number of speakers (`null` clears it); adding to a meeting without any entry starts the list with the people the meeting already recognised; works while recording and afterwards; sends the SSE event `participants` |
+| GET/POST | `/api/sessions/<id>/profile-updates` | voice profile update after the meeting (see "Voice profile update"). GET: `{updates: [{id, name, samples, seconds}]}` (no biometric data; empty while recording); a guest row also has `guest: true`, `reason` (why it cannot be applied) and `existing` (name of the person who has that name by now, else null). POST `{apply?, skip?}` (each a list of person ids, guest ids or `"all"`): apply adds the pending samples to those profiles (a guest becomes a new profile, or is added to the existing one), skip discards them; both delete what they handled. Returns `{applied: {id: n}, updates: [...still pending]}`; 400 for no choice / a person in both lists / applying a guest that has a `reason`, 409 while recording. `GET /api/sessions/<id>` carries the same list as `profile_updates` |
 | GET | `/api/sessions/<id>/doc/summary`, `/doc/todo` | `{markdown}` |
 | POST | `/api/meetings/<id>/rename` `{title}`, `/api/meetings/<id>/move` `{project, type?}` | renames/moves the meeting folder (no `type` = in the project without a folder, Steno's files leave the old folder; `project: "inbox"` = back to the inbox, see below) |
 | POST | `/api/meetings/<id>/save` `{folder}` | Save to… an existing meeting folder that lies in a subfolder of any project (an untitled meeting takes the folder's name) |
@@ -55,7 +56,51 @@ All JSON, all need the token header. Errors: `{"error": "..."}` with a 4xx/5xx s
 | POST | `/api/people/enroll/cancel` | finish early: processes what was recorded if >= 10 s, else cancels |
 
 SSE events: `hello`, `status`, `segment` `{session, segment}`, `revision` `{session, seq, text}`
-(refined text of a line: swap in place), `job`, `names`, `participants` `{session}` (the list of a meeting changed: ask `/api/sessions/<id>/participants`), `sessions`, `projects`, `settings`, `llm` (Claude status may have changed: ask `/api/llm/status` again), `enroll` (the enrolment state above, about 4 times a second while recording).
+(refined text of a line: swap in place), `refined` `{session, seqs}` (lines a refine window went through, also those whose text stayed: they have no revision), `job`, `names`, `participants` `{session}` (the list of a meeting changed: ask `/api/sessions/<id>/participants`), `sessions`, `projects`, `settings`, `llm` (Claude status may have changed: ask `/api/llm/status` again), `enroll` (the enrolment state above, about 4 times a second while recording).
+
+## Meeting language and live text
+
+- **Three modes per meeting** (`steno.language`): `sv` ("Svenska", default; KB-whisper with the
+  Swedish prompt, English words inside Swedish sentences work, refine/finalize still check each
+  30 s chunk for a longer English stretch with `[refine] detect_english`), `en` (a multilingual
+  Whisper, `language="en"`, no Swedish prompt: `[asr] english_model` live, `[refine]
+  english_model` refine, `[post] english_model` finalize; the refine fallback for English is the
+  live English model), `auto` (for meetings whose language changes in whole stretches: live
+  detects Swedish or English per utterance with the multilingual model and decodes with the
+  matching one (utterances under 1.5 s keep the previous language); refine/finalize detect per
+  30 s chunk, merge neighbours of one language and decode each range with its model). Auto
+  detects with the multilingual model, not KB: a Swedish fine-tune is a poor judge of English,
+  and its Nordic-language guesses are folded into Swedish (`asr.pick_sv_en`).
+- **Dock**: a compact segmented control `Sv | En | Auto` (`#lang-idle` in the options group,
+  `#lang-live` in the recording bar), visible before and during recording; each button has a tooltip.
+  Before recording the choice is remembered per project subfolder (`steno-lang-<project>-<type>`
+  in the page's storage, like People); during recording a click calls `POST /api/record/language`
+  and is not remembered. While the first switch loads the other model the control pulses and the
+  status reads "Loading the English model..." (`language_loading`); text for the new language
+  appears once it is loaded.
+- **Stored with the session** (`session.json`: `language` = starting mode, `language_changes` =
+  `[{t, language}]` in session seconds; written at once on a change, see formats.md). The engine
+  (`Engine.set_language`, `timeline`) decodes each live utterance by the mode at its start time;
+  `LanguageRouter` (`steno/language.py`) holds one model per language (loaded lazily, one lock per
+  model so a load never blocks the other language), and the refine worker and `finalize` pass the
+  session time of their audio (`start_s=` / `at=`) so every range is decoded with the language
+  active then. `create_live` / `create_refine_models(cfg, timeline)` / `finalize._default_transcriber`
+  build routers over the same timeline; a legacy two-letter `[asr] language` runs the single
+  model as before and cannot switch.
+- **Show live text** (Settings > While recording, `show_live_text`, default on). Off: while a
+  meeting is recorded (`recording` and `stopping`), the page lists only lines the refine pass has
+  been through (`refined` in the session payload and `segment` dicts, the `revision` and `refined`
+  events; `Recorder.refined_seqs()` keeps lines refined without a text change) plus a "Listening -
+  text appears after refinement" note. All lines stay in `detail.segments`, so speaker chips keep
+  counting them; with refine disabled in the config the setting has no effect. Lines refine skipped
+  while far behind show up at Stop (they are refined then, see below).
+- **Stop pass** (`[refine] stop_budget_s = 0`, the default): at Stop the remaining speech, plus
+  any speech skipped while far behind during the meeting, is refined with the main model however
+  long it takes (no fallback model, no 180 s limit; a window the fallback had begun is redone).
+  A budget > 0 keeps the old behaviour (fallback model beyond that estimate, 180 s limit). The
+  recorder snapshot has `finishing` while stopping (`Engine.finishing()`: `stage`
+  `transcribing` | `refining`, `pending`, `refine_total_s`, `refine_left_s`, `eta_s`); the dock
+  shows "Finishing transcript... N %" with a thin bar, the estimated time as its tooltip.
 
 ## Speakers and kept audio
 
@@ -71,15 +116,28 @@ SSE events: `hello`, `status`, `segment` `{session, segment}`, `revision` `{sess
 
 ## Participants (who is in the meeting)
 
-`src/steno/participants.py`, file format in [formats](formats.md) (`participants.json`: profile ids
-and an expected speaker count, no biometric data).
+`src/steno/participants.py`, file format in [formats](formats.md) (`participants.json`: profile ids,
+guest names and an expected speaker count, no biometric data). A *guest* is somebody in the meeting
+who has no voice profile (yet): a name only.
 
-- Before recording: the dock's People button (`#btn-people`, icon + count badge such as `2` or
-  `2/4`) opens a menu with a check item per person in People and a "Speakers - n +" stepper
-  (`stepper`, `recPeopleMenu` in app.js). The choice is remembered per project subfolder
-  (`steno-ppl-<project>-<subfolder>` in `localStorage`, same idea as the subfolder memory) and
-  sent as `participants` / `speakers` with `record/start`. Choosing nobody means everybody is
-  matched; the menu says so.
+- The dock's "who" row (`#dock-who`, `renderWho` / `whoState` / `whoChange` in app.js) sits above the
+  controls and is visible both before and during a recording, also at 420 px:
+  `Speakers [1 2 3 4 +]` then one chip per chosen person (colour dot, name, x; guests carry a small
+  "guest" tag) and `+ Add`. The count control (`countControl`) is one segmented control: clicking the
+  chosen value again clears it ("not set"), `+` turns into a small number field for 5-20 (the
+  chosen number then shows in its place; emptying the field clears it). `+ Add` opens a menu
+  (`addMenuItems`): the people from People who are not in yet, then "New person (no voice sample
+  yet)" with a name field (Enter adds; a name that is already in People adds that person instead).
+  Before recording the choice is remembered per project subfolder (`steno-ppl-<project>-<subfolder>`
+  in `localStorage`: `{p: ids, g: guest names, n}`; a guest whose name is in People by now is read
+  as that person) and sent as `participants` / `guests` / `speakers` with `record/start`. While
+  recording the same row shows and edits the running meeting: it is read from
+  `GET /api/sessions/<id>/participants` (`S.live`, refreshed on the SSE event `participants`) and
+  every change is a POST there, so live matching picks it up within a few seconds; it is disabled
+  while the recorder starts or stops. The row replaces the old People button and the stepper that
+  was hidden in its menu.
+- Choosing nobody means everybody is matched. Any entry narrows matching to the chosen people; a
+  list of guests only matches no enrolled person at all.
 - Recording: `Recorder.start(participants=...)` hands it to the engine (`Engine.participants`),
   which writes the file right after the session dir is created, before the `SpeakerTracker`
   exists. The tracker (`participants_dir`) re-reads the file in `_maybe_reload` (every 5 s, the
@@ -87,13 +145,24 @@ and an expected speaker count, no biometric data).
   (windows and cluster centroids) to the list; `count` is applied to
   `SessionClusterer.max_speakers`. A cluster already bound to a person stays bound when that
   person is taken out of the list.
+- Guests are assigned to a speaker (label layer: a cluster named after them in `speakers.json`, no
+  profile, no voice stored) in two ways: automatically by the tracker (`_assign_guests`, after every
+  segment and at the end) when it is unambiguous (exactly one unassigned guest, exactly one unnamed
+  and unbound cluster, confirmed, at least `cluster_match_s` of speech, and `count` not larger than
+  people plus guests); otherwise by the user through the namer, which lists unassigned guests as
+  quick picks next to the people who have not been heard ("Is it ..."; picking a guest leaves
+  "Remember voice" off). Naming never creates a profile for a guest on its own.
 - After the meeting: `finalize_session` uses `count` as `num_speakers` when none is given and
-  restricts its `ProfileMatcher` to the list. `ops.refine_session` (`steno refine`) does not
-  use the list.
+  restricts its `ProfileMatcher` to the list (guests only: no profiles); names of live clusters,
+  guests' included, are carried into the final transcript as usual. `ops.refine_session`
+  (`steno refine`) does not use the list.
 - Naming a speaker as a person (`POST /api/sessions/<id>/name` with `save_profile`; a typed name
   that equals an existing person adds the voice to that profile, `ops.name_cluster` /
   `name_final_speaker` use `find_by_name`) adds the person to the list when it is not empty
-  (`UiApp._note_participant`). Naming never starts a list: that would narrow matching.
+  (`UiApp._note_participant`, which also removes a guest of that name and its pending voice).
+  Naming never starts a list: that would narrow matching.
+- The meeting head's "+ Add" (below) uses the same menu and, under it, the same segmented count
+  control ("Speakers expected").
 
 ## Voice profile update (confirmed after the meeting)
 
@@ -112,6 +181,19 @@ There is no switch in Settings: it is `config.toml` only.
   app.js): "Update voice profiles from this meeting?", one switch per person with
   "n samples · duration", and Update (applies the switched-on people, discards the rest) / Skip
   (discards all). It disappears once nothing is pending.
+- Guests of the meeting that a speaker was named after (see "Participants") are listed too, as
+  "Save voice for <Name> (new person) · n samples · duration", or "Add to existing <Name>" when a
+  profile of that name exists by now. They start switched off: a new person is only saved if the
+  user switches them on. With too little speech (below `[profiles] auto_update_min_s`, or fewer
+  than 3 clear windows) the row is disabled and says why (`reason`); it can only be skipped. The
+  candidates are the window embeddings of that speaker (`ops.cluster_voice`, or the turns of the
+  final speaker when named in the final transcript: `ops.guest_voice_of_final`), outliers dropped
+  (`ops.drop_outliers`), at most 30 diverse ones, stored encrypted next to the people's
+  (`profile_updates.put_guest`). They are stored when the recording ends
+  (`SpeakerTracker._offer_guest_voices`) and when a speaker is named after a guest later
+  (`UiApp._offer_guest_voice`); never with `update = "off"`, and never applied without the user's
+  choice (also with `update = "auto"`). Update creates the profile (`resolve`), moves the guest
+  from the meeting's guests to its people and ties the named speaker to the new profile.
 - `profile_updates.prune` (used by GET) drops people who no longer exist and shows current names;
   `resolve` applies with `add_embeddings` (the profile keeps at most 30 samples), tag
   `auto:<session id>`. The session dir holds the files, so deleting the meeting deletes them.
@@ -171,6 +253,20 @@ on by default; the dock has a per-meeting "Auto title" switch that starts from i
   characters cut at a word; "Meeting" / "Untitled" or more than 10 words is rejected).
 - Failures are quiet (`QUIET_STEPS` in `api.py`): the meeting stays untitled, the log has a line,
   the job message ends with "skipped: title (...)" and no error toast appears; the other steps go on.
+
+## First-run introduction
+
+A four-step card (welcome, record, people and speakers, projects and AI) in the `#intro` modal
+`<dialog>` (`INTRO`, `showIntro` in app.js; `.intro*` in style.css). `init` opens it when
+`settings.onboarded` is not true, so a settings file from before the feature shows it once too.
+Skip, Esc, the close event and "Get started" all end it and save `onboarded: true` (best effort: a
+failed save only closes it). Settings > About > "Show introduction" leaves Settings and opens it
+again without touching the flag. Dots, Back/Next and the arrow keys move between steps; the last
+step has "Open Settings" for Claude status and glossary. A step may name controls to outline
+(`spot`: `#btn-rec`, `#btn-people`, `#empty-new` / `#btn-addmenu`); the first one that is on
+screen gets `.intro-spot` (pulsing ring) and the card moves to the opposite half of the window.
+On the very first start there is no project yet, so the dock is hidden and only step 4 outlines
+something; steps without a visible control are plain cards.
 
 ## Design (second pass)
 
@@ -295,13 +391,16 @@ on by default; the dock has a per-meeting "Auto title" switch that starts from i
   payload) who have not spoken as dimmed chips with 0 lines and a small x that takes them out
   (`.pchip.waiting`); a speaker who is not named yet ("Speaker 3") is a dashed chip with a
   hollow dot and a "?" (`.pchip.unknown`, still a button for the namer); "3 of 4" (heard
-  speakers of the expected number, only when a number is set) and "+ Person" sit in
-  `.mp-fixed`. Both open a menu: people not in the meeting yet, and the speaker-count stepper.
-  Adding the first person to an "everybody" list also puts in the people already recognised in
-  the meeting (`addPerson`), otherwise they would stop matching. The row shows while recording
-  even before the first line. The namer (`openNamer`) offers the expected-but-silent people as
-  quick picks ("Is it ..."); typing or picking an existing person's name switches the box to
-  "Add voice to <name>" and ticks it.
+  speakers of the expected number, only when a number is set) and "+ Add" sit in
+  `.mp-fixed`. Both open the Add menu (people not in the meeting yet, "New person" name field,
+  and the segmented count control). Adding the first entry to an "everybody" list also puts in the
+  people already recognised in the meeting (done by the server, `_recognised_people`), otherwise
+  they would stop matching. Guests that no speaker carries the name of yet are dashed waiting chips
+  with a "guest" tag and an x; once a speaker is named after them the chip is that speaker's. The
+  row shows while recording even before the first line. The namer (`openNamer`) offers the
+  expected-but-silent people and the unassigned guests as quick picks ("Is it ..."); typing or
+  picking an existing person's name switches the box to "Add voice to <name>" and ticks it, picking
+  a guest leaves it off (the voice can be saved after the meeting).
 - Settings has an X (top right, `#settings-close`) and Esc closes it (in a text field the first
   Esc only leaves the field); both go back to where it was opened from (`S.back`: the project and
   meeting with the scroll position, or the People list).
@@ -341,7 +440,7 @@ on by default; the dock has a per-meeting "Auto title" switch that starts from i
 
 ## Testing
 
-`tests/test_ui.py` (server, API, recorder with a fake engine, participants API), `tests/test_participants.py` and `tests/test_speakers.py` (participant list in live matching, finalize), `tests/test_projects.py` (meeting folders, moves between subfolders/projects/inbox, `folder_to_open`),
-`tests/test_settings.py`, `tests/test_shortcuts.py`, `tests/test_ai_status.py` (Claude status, login, readable CLI errors, automatic title). For a manual run against an empty data
+`tests/test_ui.py` (server, API, recorder with a fake engine, participants API), `tests/test_participants.py`, `tests/test_guests.py` (guests: live assignment, pending voices, API) and `tests/test_speakers.py` (participant list in live matching, finalize), `tests/test_projects.py` (meeting folders, moves between subfolders/projects/inbox, `folder_to_open`),
+`tests/test_settings.py` (also `onboarded`), `tests/test_shortcuts.py`, `tests/test_ai_status.py` (Claude status, login, readable CLI errors, automatic title). For a manual run against an empty data
 dir: set `STENO_DATA_DIR` to a temp folder (link its `models/` to the real models folder) and
 start `steno ui --no-browser` or `steno app`.

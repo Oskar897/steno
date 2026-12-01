@@ -101,3 +101,35 @@ def test_theme_and_transparency_settings(make_ui):
     assert c.post("/api/settings", {"transparent": 1})[0] == 400
     res = c.post("/api/settings", {"theme": "dark", "transparent": True})[1]["settings"]
     assert res["theme"] == "dark" and res["transparent"] is True
+
+
+def test_onboarded_flag_defaults_off_and_round_trips(make_ui):
+    assert settings.load().onboarded is False
+    assert settings.update({"onboarded": "yes"}).onboarded is False  # bad value ignored
+    _, c = make_ui()
+    assert c.get("/api/settings")[1]["settings"]["onboarded"] is False
+    assert c.post("/api/settings", {"onboarded": "yes"})[0] == 400
+    res = c.post("/api/settings", {"onboarded": True})[1]["settings"]
+    assert res["onboarded"] is True and settings.load().onboarded is True
+    # an older settings.json without the key reads as not onboarded; other values stay
+    old = settings.paths.data_dir() / settings.SETTINGS_NAME
+    old.write_text('{"theme": "light"}', encoding="utf-8")
+    s = settings.load()
+    assert s.onboarded is False and s.theme == "light"
+    # saving something else keeps the flag
+    settings.update({"onboarded": True})
+    assert c.post("/api/settings", {"theme": "dark"})[1]["settings"]["onboarded"] is True
+
+
+def test_show_live_text_defaults_on_and_round_trips(make_ui):
+    assert settings.load().show_live_text is True
+    assert settings.update({"show_live_text": "no"}).show_live_text is True  # bad value ignored
+    _, c = make_ui()
+    assert c.get("/api/settings")[1]["settings"]["show_live_text"] is True
+    assert c.post("/api/settings", {"show_live_text": "no"})[0] == 400
+    res = c.post("/api/settings", {"show_live_text": False})[1]["settings"]
+    assert res["show_live_text"] is False and settings.load().show_live_text is False
+    # an older settings.json without the key shows live text
+    (settings.paths.data_dir() / settings.SETTINGS_NAME).write_text('{"theme": "dark"}',
+                                                                   encoding="utf-8")
+    assert settings.load().show_live_text is True

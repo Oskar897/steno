@@ -243,6 +243,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return app.record_resume()
             if segs == ["record", "auto_title"]:
                 return app.record_auto_title(body)
+            if segs == ["record", "language"]:
+                return app.record_language(body)
             if segs == ["llm", "login"]:
                 return app.llm_login()
             if segs == ["llm", "install"]:

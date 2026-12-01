@@ -67,13 +67,15 @@
 
       <!-- recording dock -->
       <div class="dock" id="dock" data-state="idle">
+        <!-- who is in the meeting: number of speakers and people, before and during the recording -->
+        <div class="dock-who" id="dock-who" aria-label="Who is in this meeting"></div>
         <div class="dock-idle">
           <button class="btn dock-type" id="rec-type" type="button" aria-haspopup="menu" aria-label="Subfolder" title="Subfolder: where the meeting is saved" hidden></button>
           <button class="btn dock-type dock-folder" id="rec-folder" type="button" aria-label="Record into an existing folder" hidden></button>
           <input class="text dock-title" id="rec-title" type="text" placeholder="Meeting title (optional)" maxlength="80" aria-label="Meeting title" autocomplete="off">
+          <div class="seg-ctl lang-ctl" id="lang-idle" role="radiogroup" aria-label="Meeting language"></div>
           <div class="dock-opts">
             <button class="btn keep-btn title-btn" id="btn-autotitle" type="button" aria-pressed="true"><i data-icon="heading"></i><span class="lbl">Auto title</span><span class="tog" aria-hidden="true"></span></button>
-            <button class="btn keep-btn people-btn" id="btn-people" type="button" aria-haspopup="menu" aria-label="People in this meeting"><i data-icon="people"></i><span class="lbl">People</span><span class="pn" id="people-n" hidden></span></button>
             <button class="icon-btn src-btn" id="btn-src" type="button" aria-label="Audio sources" title="Audio sources"></button>
             <button class="btn keep-btn" id="btn-keep" type="button" aria-pressed="false"><i data-icon="keep"></i><span class="lbl">Keep audio</span><span class="tog" aria-hidden="true"></span></button>
           </div>
@@ -85,6 +87,7 @@
           <span class="meters" id="meters"></span>
           <span class="live-status" id="live-status"></span>
           <span class="grow"></span>
+          <div class="seg-ctl lang-ctl" id="lang-live" role="radiogroup" aria-label="Meeting language"></div>
           <button class="btn keep-btn title-btn" id="btn-autotitle-live" type="button" aria-pressed="true"><i data-icon="heading"></i><span class="lbl">Auto title</span><span class="tog" aria-hidden="true"></span></button>
           <button class="btn" id="btn-pause" type="button" title="Pause" aria-label="Pause"><i data-icon="pause"></i><span class="lbl">Pause</span></button>
           <button class="btn stop" id="btn-stop" type="button" title="Stop recording" aria-label="Stop recording"><i data-icon="stop"></i><span class="lbl">Stop</span></button>
@@ -121,6 +124,7 @@
 </div>
 <div class="toasts" id="toasts" role="status"></div>
 <dialog id="modal"></dialog>
+<dialog id="intro" class="intro" role="dialog" aria-modal="true" aria-labelledby="intro-title" aria-describedby="intro-text"></dialog>
 <datalist id="people-names"></datalist>
 </body>
 </html>

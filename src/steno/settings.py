@@ -50,6 +50,13 @@ class AppSettings:
     transparent: bool = True
     # Desktop app: a small always-on-top strip (timer, pause, stop) while recording.
     mini_strip: bool = True
+    # Meeting view while recording: show the live draft lines as they come. Off: only lines the
+    # refine pass has already rewritten are shown (a delay of up to about a minute), so no
+    # half-right draft text appears on screen. After Stop everything is shown.
+    show_live_text: bool = True
+    # The first-run introduction has been shown (finished or skipped). Settings > Show
+    # introduction opens it again without touching this flag.
+    onboarded: bool = False
 
 
 def clean_terms(values: Any) -> list[str]:

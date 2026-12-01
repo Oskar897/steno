@@ -22,6 +22,7 @@ from steno.config import (
     ConfigError,
     config_from_dict,
 )
+from steno.language import LanguageTimeline
 from steno.profiles import ProfileStore
 from steno.transcript import SessionWriter
 from steno.windows import Word
@@ -458,8 +459,9 @@ def test_finalize_builds_its_backend_with_post_model_language_and_prompt(monkeyp
     made = []
     monkeypatch.setitem(asr_mod.BACKENDS, "faster-whisper", lambda c: made.append(c) or object())
     cfg = replace(Config(), asr=replace(Config().asr, language="sv", initial_prompt="p"))
-    fz._default_transcriber(cfg, longform=True)()
-    fz._default_transcriber(cfg)()
+    tl = LanguageTimeline("sv")
+    fz._default_transcriber(cfg, tl, {}, longform=True)()._instance("sv")  # a language router
+    fz._default_transcriber(cfg, tl, {})()._instance("sv")
     long, sel = made
     assert long.model == sel.model == cfg.post.asr_model
     assert long.initial_prompt == sel.initial_prompt == "p" and long.language == "sv"

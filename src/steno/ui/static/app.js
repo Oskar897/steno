@@ -227,7 +227,7 @@ document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") {
     if (openMenu) { closeMenu(true); ev.preventDefault(); return; }
     if (!$("scrim").hidden) { closeDrawer(); return; }
-    if (S.view === "settings" && !$("modal").open && !ev.defaultPrevented) {
+    if (S.view === "settings" && !$("modal").open && !$("intro").open && !ev.defaultPrevented) {
       const t = ev.target;
       // in a field the first Esc only leaves the field (the glossary has unsaved text), the next one closes
       if (t && t.matches && t.matches("input, textarea, select")) t.blur(); else leaveSettings();
@@ -399,6 +399,8 @@ const S = {
   // until which we poll for the end of a sign-in; `autoTitle` = the dock's switch for the next meeting
   llm: { state: "unknown", method: "", plan: "", detail: "" }, llmWait: 0, llmPoll: false,
   autoTitle: true, autoTitleDefault: true,
+  onboarded: true,        // the first-run introduction has been shown (settings `onboarded`)
+  showLive: true,         // settings `show_live_text`: draft lines are shown while recording
 };
 // Drag a meeting to another place (see "drag to move" below): `press` while the long-press is
 // pending, `active` while dragging, `suppress` swallows the click that ends a drag.
@@ -753,6 +755,107 @@ function leaveSettings() {
   }
 }
 
+// ---------------------------------------------------------------- first-run introduction
+
+/* Four short cards in a modal <dialog> (focus stays inside, Esc skips). Shown once on the first start
+   (settings `onboarded` is false), then only from Settings > Show introduction. `spot` lists the real
+   controls to outline on that step (the first one on screen wins; none = plain card). */
+const INTRO = [
+  { icon: "logo", title: "Welcome to Steno",
+    text: "Steno writes down your meetings, in Swedish and English, on this computer. Your audio never leaves it." },
+  { icon: "mic", title: "Record a meeting", spot: ["btn-rec"],
+    text: "Choose microphone and system audio with the sources button, then press Record. Live text appears as people talk; after you press Stop, Steno works out who said what.",
+    note: "Keep audio saves the raw recording as well. It is off until you switch it on." },
+  { icon: "people", title: "People and speakers", spot: ["btn-people"],
+    text: "Add people under People with a short voice sample so Steno can recognise them, and choose who is in a meeting. Click a speaker chip to name a voice it does not know yet.",
+    note: "Voice profiles only learn from a meeting after you confirm. A voiceprint is personal data, so ask everyone before you record." },
+  { icon: "folder", title: "Projects and AI", spot: ["empty-new", "btn-addmenu"],
+    text: "Organise meetings in projects and subfolders, which can be any folder on your computer. Summary, to-do and clean-up use your own Claude Code login and send only text.",
+    settings: true },
+];
+
+let introOpen = false;
+function showIntro() {
+  if (introOpen) return;
+  introOpen = true;
+  closeMenu(); closeDrawer();
+  const dlg = $("intro");
+  let step = 0, spot = null;
+  const art = h("div", { class: "intro-art" });
+  const title = h("h3", { id: "intro-title" });
+  const text = h("p", { id: "intro-text", class: "intro-text" });
+  const note = h("p", { class: "intro-note" });
+  const more = h("button", { class: "btn small intro-more", type: "button", text: "Open Settings", onclick: () => finish(true) });
+  const dots = h("div", { class: "intro-dots", "aria-hidden": "true" }, INTRO.map(() => h("i")));
+  const count = h("span", { class: "sr-only", "aria-live": "polite" });
+  const skip = h("button", { class: "btn ghost", type: "button", text: "Skip", onclick: () => finish(false) });
+  const back = h("button", { class: "btn", type: "button", text: "Back", onclick: () => go(step - 1) });
+  const next = h("button", { class: "btn primary", type: "button", onclick: () => (step === INTRO.length - 1 ? finish(false) : go(step + 1)) });
+  const card = h("div", { class: "intro-card", tabindex: "-1" }, art, title, text, note, more,
+    h("div", { class: "intro-foot" }, dots, h("div", { class: "intro-btns" }, skip, h("span", { class: "grow" }), back, next)), count);
+
+  function clearSpot() { if (spot) { spot.classList.remove("intro-spot"); spot = null; } }
+  function visible(el) {
+    if (!el || el.hidden || !el.getClientRects().length) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.right > 0 && r.left < innerWidth && r.bottom > 0 && r.top < innerHeight;
+  }
+  function paint() {
+    const d = INTRO[step], last = step === INTRO.length - 1;
+    art.replaceChildren(d.icon === "logo" ? document.querySelector("svg.logo").cloneNode(true) : icon(d.icon));
+    title.textContent = d.title;
+    text.textContent = d.text;
+    note.textContent = d.note || ""; note.hidden = !d.note;
+    more.hidden = !d.settings;
+    [...dots.children].forEach((dot, i) => dot.classList.toggle("on", i === step));
+    count.textContent = `Step ${step + 1} of ${INTRO.length}`;
+    back.hidden = step === 0;
+    skip.hidden = last;
+    next.textContent = last ? "Get started" : "Next";
+    clearSpot();
+    const target = (d.spot || []).map($).find(visible);
+    if (target) {
+      target.classList.add("intro-spot");
+      spot = target;
+      // keep the card clear of the outlined control: card at the top when the control is in the lower half
+      const r = target.getBoundingClientRect();
+      dlg.dataset.pos = r.top + r.height / 2 > innerHeight / 2 ? "top" : "bottom";
+    } else {
+      delete dlg.dataset.pos;
+    }
+  }
+  function go(n) { step = Math.max(0, Math.min(INTRO.length - 1, n)); paint(); }
+  function finish(openSettings) {
+    if (!introOpen) return;
+    introOpen = false;
+    clearSpot();
+    dlg.removeEventListener("cancel", onCancel);
+    dlg.removeEventListener("keydown", onKey);
+    dlg.removeEventListener("close", onClosed);
+    if (dlg.open) dlg.close();
+    dlg.replaceChildren();
+    delete dlg.dataset.pos;
+    if (!S.onboarded) {  // best effort: a failed save only means the tour may show once more
+      S.onboarded = true;
+      api("POST", "/api/settings", { onboarded: true }).catch(() => {});
+    }
+    if (openSettings) showSettings();
+  }
+  const onCancel = (ev) => { ev.preventDefault(); finish(false); };  // Esc = skip
+  const onClosed = () => finish(false);
+  const onKey = (ev) => {
+    if (ev.key === "ArrowRight" && step < INTRO.length - 1) { go(step + 1); ev.preventDefault(); }
+    else if (ev.key === "ArrowLeft" && step > 0) { go(step - 1); ev.preventDefault(); }
+  };
+  dlg.addEventListener("cancel", onCancel);
+  dlg.addEventListener("keydown", onKey);
+  dlg.addEventListener("close", onClosed);
+  dlg.replaceChildren(card);
+  paint();
+  dlg.showModal();
+  card.focus({ preventScroll: true });
+}
+
 // ---------------------------------------------------------------- settings
 
 const AUTO = [
@@ -763,11 +866,17 @@ const AUTO = [
   ["auto_todo", "To-do automatically", "Then writes todo.md with explicit commitments."],
 ];
 
+function reopenIntro() {  // leave Settings first, so the steps can outline the real controls
+  leaveSettings();
+  setTimeout(showIntro, 200);
+}
+
 async function loadSettings() {
   let data;
   try { data = await api("GET", "/api/settings"); } catch (e) { if (!missing(e)) throw e; data = { settings: {} }; }
   const s = data.settings || {};
   if (typeof s.auto_title === "boolean") setAutoTitleDefault(s.auto_title);
+  S.showLive = s.show_live_text !== false;
   const box = $("settings");
   const page = h("div", { class: "page" });
   box.replaceChildren(page);
@@ -852,6 +961,16 @@ async function loadSettings() {
         h("div", { class: "pn" }, h("div", { text: "Transparent background" }), h("div", { class: "sub", text: "Your wallpaper shows softly through the window. Off: solid background." })), glass),
       h("label", { class: "set-row", for: "set-mini" },
         h("div", { class: "pn" }, h("div", { text: "Mini strip while recording" }), h("div", { class: "sub", text: "A small bar with timer, Pause and Stop stays on top of other windows while Steno is not in front. Drag it anywhere; x hides it until the next recording. Hidden from screen sharing." })), strip)));
+  const live = h("input", { type: "checkbox", class: "switch", id: "set-live-text" });
+  live.checked = S.showLive;
+  live.addEventListener("change", async () => {
+    const res = await guarded(() => api("POST", "/api/settings", { show_live_text: live.checked }));
+    if (res) setShowLive(live.checked); else live.checked = !live.checked;
+  });
+  page.append(h("h2", { class: "set-h", text: "While recording" }),
+    h("div", { class: "group" },
+      h("label", { class: "set-row", for: "set-live-text" },
+        h("div", { class: "pn" }, h("div", { text: "Show live text" }), h("div", { class: "sub", text: "On: lines appear a few seconds after someone speaks, as a rough draft that gets corrected. Off: only text the refinement has already corrected is shown, about a minute behind, so nothing half right appears on screen (for sharing your screen). After Stop everything is shown." })), live)));
   const group = h("div", { class: "group" });
   page.append(h("h2", { class: "set-h", text: "Claude" }),
     h("div", { class: "group" }, h("div", { class: "set-row static", id: "set-llm" })));
@@ -887,7 +1006,10 @@ async function loadSettings() {
     h("div", { class: "group" },
       kv("Speech recognition", cfg.asr_model), kv("Language model", cfg.llm_model),
       kv("Version", S.status.version ? "v" + S.status.version : ""),
-      kv("Data", "Audio stays on this computer. Only transcript text goes to Claude, for Title, Clean up, Summary and To-do.")));
+      kv("Data", "Audio stays on this computer. Only transcript text goes to Claude, for Title, Clean up, Summary and To-do."),
+      h("div", { class: "set-row static" },
+        h("div", { class: "pn" }, h("div", { text: "Introduction" }), h("div", { class: "sub", text: "A short tour of recording, people and projects." })),
+        h("button", { class: "btn small", id: "btn-intro", type: "button", text: "Show introduction", onclick: reopenIntro }))));
 }
 
 function sideMeetings(id) {
@@ -1535,7 +1657,8 @@ function renderTop() {
   $("feed").parentElement.hidden = !$("empty").hidden;
   dock.hidden = !$("empty").hidden;
   renderAutoTitle();
-  renderPeopleBtn();
+  renderWho();
+  renderLang();
   renderStrip();
   updateButtons();
 }
@@ -1636,6 +1759,52 @@ function sourceMenu() {
   ];
 }
 
+// ---- meeting language: Sv | En | Auto, before and during a recording (see steno.language)
+
+const LANGS = [
+  ["sv", "Sv", "Svenska: the Swedish speech model. English words inside Swedish sentences are fine; use Auto when whole stretches are English."],
+  ["en", "En", "English: a multilingual model set to English, for English-only meetings. Swedish speech would come out wrong."],
+  ["auto", "Auto", "Auto: each stretch is detected as Swedish or English and heard by the matching model. For meetings that switch language. A little slower; a switch can take a few seconds."],
+];
+function initLang() {
+  for (const id of ["lang-idle", "lang-live"]) {
+    $(id).replaceChildren(...LANGS.map(([mode, label, tip]) =>
+      h("button", { type: "button", role: "radio", "data-v": mode, text: label, title: tip, "aria-label": tip.split(":")[0], onclick: () => pickLang(mode) })));
+  }
+}
+const recLangKey = () => `steno-lang-${S.sel}-${S.sel === "inbox" ? "" : recType(S.sel)}`;
+function recLang() {  // the next meeting's language, remembered per project subfolder like the other dock choices
+  const v = S.sel ? remember(recLangKey()) : null;
+  return LANGS.some((l) => l[0] === v) ? v : ((S.status.config || {}).default_language || "sv");
+}
+function renderLang() {
+  const r = S.status.recorder || {}, st = r.state || "idle";
+  const active = st === "starting" || st === "recording" || st === "stopping";
+  const cur = active ? r.language : recLang();
+  const loading = st === "recording" && !!r.language_loading;
+  for (const id of ["lang-idle", "lang-live"]) {
+    const box = $(id);
+    box.classList.toggle("loading", loading);
+    for (const b of box.children) {
+      const on = b.dataset.v === cur;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-checked", String(on));
+      b.disabled = st === "starting" || st === "stopping";
+    }
+  }
+}
+async function pickLang(mode) {
+  const r = S.status.recorder || {}, st = r.state || "idle";
+  if (st === "recording") {  // applies to the speech from now on; the other model loads on the first switch
+    if (mode === r.language) return;
+    const res = await guarded(() => api("POST", "/api/record/language", { language: mode }));
+    if (res && res.recorder) { S.status.recorder = res.recorder; renderTop(); }
+  } else if (st === "idle" || st === "error") {
+    remember(recLangKey(), mode);
+    renderLang();
+  }
+}
+
 const BAR_W = [0.55, 0.85, 1, 0.75, 0.5];
 function meter(key, label) {  // built once; renderStrip only moves the bars
   const m = h("span", { class: "meter", "data-src": key, title: label }, icon(key === "mic" ? "mic" : "system"),
@@ -1664,10 +1833,17 @@ function renderStrip() {
     });
   }
   const out = [];
-  const word = st === "stopping" ? `Finishing${r.backlog ? ` · ${r.backlog} pending` : ""}`
+  const fin = st === "stopping" ? finishing(r) : null;
+  const word = fin ? fin.text
+    : r.language_loading ? `Loading the ${r.language === "en" ? "English" : "language"} model...`
     : r.paused ? "Paused" : r.backlog > 0 ? `Transcribing · ${r.backlog} queued` : "Listening";
-  if (st === "stopping") out.push(h("span", { class: "spinner" }));
-  if (r.speaker && !r.paused && st === "recording") {
+  if (st === "stopping" || r.language_loading) out.push(h("span", { class: "spinner" }));
+  if (fin && fin.frac != null) {
+    const bar = h("span", { class: "fin-bar" }, h("i"));
+    bar.firstChild.style.transform = `scaleX(${fin.frac.toFixed(2)})`;
+    out.push(bar);
+  }
+  if (r.speaker && !r.paused && st === "recording" && !r.language_loading) {
     const s = h("span", { class: "spk", text: r.speaker });
     s.style.setProperty("--c", speakerColor(S.feed.get(r.session) || LIVE_SCOPE, r.speaker));
     out.push(s);
@@ -1681,7 +1857,22 @@ function renderStrip() {
     $("live-status").dataset.key = statusKey;
     $("live-status").replaceChildren(...out);
   }
-  $("live-status").title = word;
+  $("live-status").title = fin && fin.tip ? fin.tip : word;
+}
+
+// After Stop the rest of the speech is transcribed again with the main model, however long that takes:
+// text + a progress bar (share of the speech left to refine) and the estimated time left as the tooltip.
+function finishing(r) {
+  const f = r.finishing;
+  if (!f) return { text: "Finishing transcript...", frac: null };
+  if (f.stage === "refining" && f.refine_total_s > 0) {
+    const frac = Math.max(0, Math.min(1, 1 - f.refine_left_s / f.refine_total_s));
+    const left = f.eta_s == null ? "" : f.eta_s < 60 ? "less than a minute left" : `about ${Math.round(f.eta_s / 60)} min left`;
+    return { text: `Finishing transcript... ${Math.min(99, Math.round(frac * 100))} %`, frac,
+      tip: `Refining the last speech with the best model${left ? " (" + left + ")" : ""}. Steno is done when this ends.` };
+  }
+  if (f.stage === "refining") return { text: "Finishing transcript...", frac: null };
+  return { text: f.pending ? `Finishing transcript... ${f.pending} pending` : "Finishing transcript...", frac: null };
 }
 
 function renderJobChip() {
@@ -1700,9 +1891,10 @@ async function startRecording() {
   if (!S.sel || (curProject() || {}).archived) return;
   remember("steno-opts", JSON.stringify(S.opts));
   await ensurePeople(0);  // the chosen people must still exist
-  const body = { project: S.sel, mic: S.opts.mic, loopback: S.opts.loop, keep_audio: S.opts.keep, auto_title: S.autoTitle };
-  const chosen = recPeople();  // who is in the meeting (per subfolder, see the People button)
+  const body = { project: S.sel, mic: S.opts.mic, loopback: S.opts.loop, keep_audio: S.opts.keep, auto_title: S.autoTitle, language: recLang() };
+  const chosen = recWho();  // who is in the meeting (per subfolder, see the row above the dock)
   if (chosen.ids.length) body.participants = chosen.ids;
+  if (chosen.guests.length) body.guests = chosen.guests;
   if (chosen.n) body.speakers = chosen.n;
   const type = S.sel !== "inbox" ? recType(S.sel) : "";
   if (type) body.type = type;
@@ -1766,6 +1958,10 @@ async function fetchDetail(m) {
   m.detail.speakers = m.detail.speakers || [];
   m.detail.participants = m.detail.participants || { profiles: [], count: null };
   m.detail.profile_updates = m.detail.profile_updates || [];
+  if (m.detail.profile_updates.length && !m.detail.recording) {  // the listing also knows who exists by now
+    try { m.detail.profile_updates = (await api("GET", `/api/sessions/${enc(m.info.session)}/profile-updates`)).updates || []; }
+    catch (e) { /* the summary of the session payload will do */ }
+  }
   await loadDocs(m);
 }
 
@@ -2029,9 +2225,23 @@ function buildMeeting(m) {
   return m.el;
 }
 
+// "Show live text" off: while this meeting is being recorded only lines the refine pass has rewritten are shown
+// (all lines stay in m.detail.segments, so the speaker chips keep counting them). Needs the refine pass.
+function hideDrafts(m) {
+  const r = S.status.recorder || {};
+  return S.showLive === false && (S.status.config || {}).refine !== false
+    && (r.state === "recording" || r.state === "stopping") && r.session === m.info.session;
+}
+const shownSegs = (m) => (hideDrafts(m) ? m.detail.segments.filter((s) => s.refined) : m.detail.segments);
+function setShowLive(on) {
+  if (S.showLive === on) return;
+  S.showLive = on;
+  for (const m of S.feed.values()) if (m.detail && m.linesEl) renderLines(m);
+}
+
 function renderLines(m) {
   m.linesEl.replaceChildren(); m.rows = new Map(); m.spk = new Map();  // colours: by first appearance in this transcript
-  const segs = m.detail.segments;
+  const segs = shownSegs(m);
   const frag = document.createDocumentFragment();
   segs.forEach((s, i) => frag.append(segRow(m, s, segs[i - 1])));
   m.linesEl.append(frag);
@@ -2039,7 +2249,13 @@ function renderLines(m) {
 }
 
 function syncEmptyNote(m) {
-  const note = m.linesEl.querySelector(".empty-meeting");
+  const note = m.linesEl.querySelector(".empty-meeting"), hint = m.linesEl.querySelector(".live-note");
+  if (hideDrafts(m)) {  // always last: the lines above are the refined ones
+    if (note) note.remove();
+    m.linesEl.append(hint || h("div", { class: "live-note" }, h("span", { class: "spinner" }), "Listening - text appears after refinement."));
+    return;
+  }
+  if (hint) hint.remove();
   if (m.detail.segments.length) { if (note) note.remove(); return; }
   if (!note) {
     m.linesEl.append(m.info.recording
@@ -2052,9 +2268,10 @@ function syncEmptyNote(m) {
 // chosen for the meeting who have not spoken yet (dimmed, 0 lines), "3 of 4" and "+ Person" at the end
 
 /* Chips of the shown transcript: speakers in order of first appearance (so colours match the lines), then
-   expected people who have not spoken. [{kind: "speaker" | "waiting", key, name, count, seg, unknown, pid}].
+   expected people who have not spoken. [{kind: "speaker" | "waiting", key, name, count, seg, unknown, pid, guest}].
    `seg` is a line to name from (the first one that can be named), else null. `unknown`: not named yet
-   ("Speaker 3"). `pid`: the voice profile id when known. Lines are grouped by the name they show, like the
+   ("Speaker 3"). `pid`: the voice profile id when known. `guest`: a waiting guest (a name without a voice
+   profile, no speaker has been given the name yet). Lines are grouped by the name they show, like the
    colours. Lines without a name are left out. */
 function peopleOf(m) {
   const by = new Map();
@@ -2078,7 +2295,11 @@ function peopleOf(m) {
     const person = personById(id);
     if (!person) continue;  // deleted since, or the People list is not loaded yet
     if (list.some((p) => p.pid === id || (p.kind === "speaker" && !p.unknown && sameName(p.name, person.name)))) continue;
-    list.push({ kind: "waiting", key: "w:" + id, name: person.name, count: 0, seg: null, unknown: false, pid: id });
+    list.push({ kind: "waiting", key: "w:" + id, name: person.name, count: 0, seg: null, unknown: false, pid: id, guest: false });
+  }
+  for (const name of part.guests || []) {  // a guest is "assigned" once a speaker carries the name
+    if (list.some((p) => p.kind === "speaker" && !p.unknown && sameName(p.name, name))) continue;
+    list.push({ kind: "waiting", key: "g:" + name.toLowerCase(), name, count: 0, seg: null, unknown: false, pid: null, guest: true });
   }
   return list;
 }
@@ -2091,9 +2312,13 @@ function personChip(m, p) {
   const lines = `${p.count} line${p.count === 1 ? "" : "s"}`;
   let chip;
   if (p.kind === "waiting") {
-    chip = h("span", { class: "pchip waiting", title: `${p.name} is in this meeting but has not been heard yet` }, ...kids,
-      h("button", { class: "pc-x", type: "button", title: `Take ${p.name} out of this meeting`, "aria-label": `Remove ${p.name}`,
-        onclick: () => guarded(() => changePeople(m, { remove: p.pid })) }, icon("x")));
+    if (p.guest) kids.splice(2, 0, h("span", { class: "pc-tag", text: "guest" }));  // after the name
+    const gone = p.guest ? { remove_guest: p.name } : { remove: p.pid };
+    chip = h("span", { class: "pchip waiting" + (p.guest ? " guest" : ""),
+      title: p.guest ? `${p.name} is a guest (no saved voice) and has not been matched to a speaker yet. Click a speaker chip to say who is who`
+        : `${p.name} is in this meeting but has not been heard yet` }, ...kids,
+    h("button", { class: "pc-x", type: "button", title: `Take ${p.name} out of this meeting`, "aria-label": `Remove ${p.name}`,
+      onclick: () => guarded(() => changePeople(m, gone)) }, icon("x")));
   } else if (p.seg) {
     chip = h("button", { class: "pchip nameable" + (p.unknown ? " unknown" : ""), type: "button",
       title: p.unknown ? `${p.name} is not named yet (${lines}). Click to say who this is` : `${p.name}: ${lines}. Click to rename` }, ...kids);
@@ -2127,10 +2352,10 @@ function initPeople(m) {
 function updatePeople(m) {
   const box = m.peopleEl;
   if (!box) return;
-  const part = m.detail.participants || { profiles: [], count: null };
+  const part = m.detail.participants || { profiles: [], guests: [], count: null };
   const list = peopleOf(m);
   const spoken = list.filter((p) => p.kind === "speaker").length;
-  box.hidden = !(list.length || part.profiles.length || part.count || m.info.recording);
+  box.hidden = !(list.length || part.profiles.length || (part.guests || []).length || part.count || m.info.recording);
   const keys = JSON.stringify([list.map((p) => [p.kind, p.key, !!p.seg, p.unknown]), part.count, spoken]);
   if (keys === m.peopleKeys) {  // same chips: only the counts moved
     const chips = [...box.querySelectorAll(".mp-chips .pchip:not(.more)")];
@@ -2138,8 +2363,8 @@ function updatePeople(m) {
   } else {
     m.peopleKeys = keys;
     const more = h("button", { class: "pchip more", type: "button", hidden: true, onclick: () => { m.peopleOpen = !m.peopleOpen; fitPeople(m); } });
-    const add = h("button", { class: "pchip add", type: "button", "aria-haspopup": "menu", title: "Add someone from People to this meeting" },
-      icon("plus"), h("span", { text: "Person" }));
+    const add = h("button", { class: "pchip add", type: "button", "aria-haspopup": "menu", title: "Add someone from People, or a new person by name, and set the number of speakers" },
+      icon("plus"), h("span", { text: "Add" }));
     add.addEventListener("click", () => ensurePeople().then(() => showMenu(add, () => addPersonMenu(m))));
     const cnt = part.count ? h("button", { class: "pchip cnt", type: "button", "aria-haspopup": "menu",
       title: `${spoken} of ${part.count} expected speakers heard. Click to change the expected number`, text: `${spoken} of ${part.count}` }) : null;
@@ -2212,11 +2437,12 @@ function segRow(m, seg, prev) {
 function appendSegment(m, seg, silent) {
   const segs = m.detail.segments;
   if (segs.length && seg.seq <= segs[segs.length - 1].seq) return;  // already have it
-  const prev = segs[segs.length - 1];
+  const prev = shownSegs(m).slice(-1)[0];
   segs.push(seg);
   if (!m.linesEl) return;
-  const row = segRow(m, seg, prev);
   updatePeople(m);
+  if (hideDrafts(m) && !seg.refined) { syncEmptyNote(m); return; }  // a draft: shown once it is refined
+  const row = segRow(m, seg, prev);
   if (!silent) row.classList.add("enter");
   m.linesEl.append(row);
   syncEmptyNote(m);
@@ -2224,12 +2450,28 @@ function appendSegment(m, seg, silent) {
   if (S.stick) scrollToEnd(); else { S.unseen += 1; renderJump(); }
 }
 
+function markRefined(m, seqs) {
+  const set = new Set(seqs);
+  let hidden = false;
+  for (const s of m.detail.segments) if (set.has(s.seq) && !s.refined) { s.refined = true; hidden = true; }
+  if (hidden) scheduleReshow(m);
+}
+function scheduleReshow(m) {  // a window refines many lines together: rebuild the list once per burst
+  if (m.reshow || !m.linesEl || !hideDrafts(m)) return;
+  m.reshow = setTimeout(() => { m.reshow = null; if (m.linesEl && m.detail) renderLines(m); }, 120);
+}
+
 function reviseSegment(m, seq, text) {
   const seg = m.detail.segments.find((x) => x.seq === seq);
   if (!seg || seg.text === text) return;
   seg.text = text;
+  const wasHidden = !seg.refined;
+  seg.refined = true;
   const p = m.rows && m.rows.get(seq);
-  if (!p) return;
+  if (!p) {  // a draft that was hidden: show it now
+    if (wasHidden) scheduleReshow(m);
+    return;
+  }
   p.textContent = text;
   p.classList.remove("revised");
   void p.offsetWidth;  // restart the highlight
@@ -2339,10 +2581,15 @@ function renderUpdates(m) {
   box.hidden = !list.length || !!m.info.recording;
   box.replaceChildren();
   if (box.hidden) return;
-  const checks = list.map((u) => h("input", { class: "switch", type: "checkbox", checked: true, "aria-label": `Learn ${u.name}'s voice from this meeting` }));
-  const rows = list.map((u, i) => h("label", { class: "vu-row" }, checks[i],
-    h("span", { class: "vu-name", text: u.name }),
-    h("span", { class: "vu-sub", text: `${u.samples} sample${u.samples === 1 ? "" : "s"} · ${speechLength(u.seconds)}` })));
+  // People who were recognised start switched on. A guest is a new person: saved only if you switch it on, and
+  // not at all (a reason is shown) when there is too little speech to learn from.
+  const checks = list.map((u) => h("input", { class: "switch", type: "checkbox", checked: !u.guest, disabled: !!u.reason,
+    "aria-label": u.guest ? `Save the voice of ${u.name}, a new person` : `Learn ${u.name}'s voice from this meeting` }));
+  const sub = (u) => `${u.samples} sample${u.samples === 1 ? "" : "s"} · ${speechLength(u.seconds)}`;
+  const rows = list.map((u, i) => h("label", { class: "vu-row" + (u.reason ? " off" : ""), title: u.reason || null }, checks[i],
+    h("span", { class: "vu-name" }, !u.guest ? u.name : u.existing ? `Add to existing ${u.existing}` : `Save voice for ${u.name} `,
+      u.guest && !u.existing ? h("span", { class: "vu-new", text: "(new person)" }) : null),
+    h("span", { class: "vu-sub", text: sub(u) })));
   const update = h("button", { class: "btn small primary", type: "button", text: "Update" });
   const skip = h("button", { class: "btn small", type: "button", text: "Skip" });
   const sync = () => { update.disabled = !checks.some((c) => c.checked); };
@@ -2362,8 +2609,11 @@ function renderUpdates(m) {
   skip.addEventListener("click", () => send(false));
   box.append(
     h("div", { class: "vu-title", text: "Update voice profiles from this meeting?" }),
-    h("div", { class: "vu-hint", text: "Steno recognised these people. If a name is wrong, switch it off so a wrong voice is not learnt." }),
+    h("div", { class: "vu-hint", text: list.some((u) => u.guest)
+      ? "If a name is wrong, switch it off so a wrong voice is not learnt. A new person is only saved if you switch them on."
+      : "Steno recognised these people. If a name is wrong, switch it off so a wrong voice is not learnt." }),
     ...rows,
+    ...list.filter((u) => u.reason).map((u) => h("div", { class: "vu-why", text: `Cannot save ${u.name}: ${u.reason}.` })),
     h("div", { class: "vu-btns" }, skip, update));
 }
 
@@ -2748,11 +2998,13 @@ function initDrag() {
 
 // ---------------------------------------------------------------- who is in the meeting
 
-/* Chosen before recording (the People button in the dock) or changed in the meeting head ("+ Person").
-   The server keeps it per meeting in participants.json: live recognition and Finalize then only match
-   these people; an empty list means everybody. See docs/app.md. */
+/* Chosen before recording (the row above the dock's controls), changed while recording (same row, written to
+   the running meeting) or in the meeting head ("+ Add"). The server keeps it per meeting in participants.json:
+   live recognition and Finalize then only match the listed people; no list means everybody. People who are
+   not in People yet are "guests": a name, no voice. See docs/app.md. */
 
 const MAX_SPEAKERS = 20;
+const enc = encodeURIComponent;
 let peopleStamp = 0, peopleFetch = null;
 function ensurePeople(maxAge = 5000) {  // the People list (names for the chips), fetched when older than maxAge ms
   if (peopleStamp && Date.now() - peopleStamp < maxAge) return Promise.resolve(S.people);
@@ -2767,98 +3019,213 @@ function ensurePeople(maxAge = 5000) {  // the People list (names for the chips)
 const personById = (id) => S.people.find((p) => p.id === id) || null;
 const sameName = (a, b) => String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
 
-/* A small "Speakers - 4 +" control for a menu. `set(n)` gets a number or null (not set); the shown
-   value follows the clicks at once, the caller saves it. */
-function stepper(start, set) {
-  let n = start;
-  const val = h("span", { class: "st-val" });
-  const minus = h("button", { class: "st-b", type: "button", "aria-label": "Fewer speakers", text: "−" });
-  const plus = h("button", { class: "st-b", type: "button", "aria-label": "More speakers", text: "+" });
-  const show = () => { val.textContent = n === null ? "any" : String(n); minus.disabled = n === null; plus.disabled = n === MAX_SPEAKERS; };
-  minus.addEventListener("click", () => { n = n === null || n <= 1 ? null : n - 1; show(); set(n); });
-  plus.addEventListener("click", () => { n = n === null ? 2 : Math.min(MAX_SPEAKERS, n + 1); show(); set(n); });
-  show();
-  return h("div", { class: "stepper", title: "How many people will speak, guests included. Steno will not invent more voices than this." },
-    h("span", { class: "st-l", text: "Speakers" }), minus, val, plus);
-}
-const menuHint = (text) => ({ node: h("div", { class: "mhint", text }) });
-
-// before recording: chosen people and expected speakers, remembered per subfolder (meeting type)
-const recPeopleKey = () => `steno-ppl-${S.sel}-${S.sel === "inbox" ? "" : recType(S.sel)}`;
-function recPeople() {
-  let v = null;
-  try { v = JSON.parse(remember(recPeopleKey()) || "null"); } catch (e) { /* bad prefs */ }
-  const ids = v && Array.isArray(v.p) ? v.p.filter((x) => typeof x === "string") : [];
-  const n = v && Number.isInteger(v.n) && v.n >= 1 && v.n <= MAX_SPEAKERS ? v.n : null;
-  return { ids: peopleStamp ? ids.filter((id) => personById(id)) : ids, n };
-}
-function setRecPeople(ids, n) {
-  remember(recPeopleKey(), ids.length || n ? JSON.stringify({ p: ids, n }) : null);
-  renderPeopleBtn();
-}
-
-function renderPeopleBtn() {
-  const btn = $("btn-people");
-  if (!btn || !S.sel) return;
-  const { ids, n } = recPeople();
-  const names = ids.map((id) => (personById(id) || {}).name).filter(Boolean);
-  const r = S.status.recorder || {}, st = r.state || "idle";
-  btn.disabled = st === "starting" || st === "recording" || st === "stopping" || (curProject() || {}).archived === true;
-  btn.classList.toggle("on", !!(ids.length || n));
-  const badge = $("people-n");
-  const text = n ? `${ids.length}/${n}` : ids.length ? String(ids.length) : "";
-  badge.hidden = !text;
-  if (badge.textContent !== text) badge.textContent = text;
-  btn.title = names.length || n
-    ? `In this meeting: ${names.join(", ") || "nobody chosen"}${n ? `; ${n} speakers expected` : ""}. Click to change.`
-    : "Who is in this meeting? Choose people so Steno only has to tell them apart (optional).";
-}
-
-function recPeopleMenu() {
-  const cur = recPeople();
-  const toggle = (id) => () => {
-    const now = recPeople();
-    setRecPeople(now.ids.includes(id) ? now.ids.filter((x) => x !== id) : [...now.ids, id], now.n);
+/* The number of speakers as one segmented control: 1 2 3 4 +. "+" is for five or more (it turns into a small
+   number field; the chosen number then shows in its place). Clicking the chosen value again clears it ("not
+   set": Steno decides), and so does emptying the field. `set(n)` gets a number or null; the shown value
+   follows the clicks at once, the caller saves it. The element has `setValue(n)` and `setDisabled(bool)`. */
+function countControl(start, set) {
+  let n = start || null, editing = false, off = false;
+  const opts = h("div", { class: "sc-opts", role: "radiogroup", "aria-label": "Number of speakers" });
+  const el = h("div", { class: "seg-count", title: "How many people will speak, guests included. Steno will not invent more voices than this. Click the chosen number again to clear it." },
+    h("span", { class: "sc-l", text: "Speakers" }), opts);
+  const choose = (v) => { n = v; editing = false; paint(); set(n); };
+  const paint = () => {
+    const btns = [1, 2, 3, 4].map((k) => h("button", {
+      class: "sc-b" + (n === k ? " on" : ""), type: "button", role: "radio", "aria-checked": String(n === k), disabled: off,
+      title: n === k ? `${k} expected. Click to clear` : `${k} expected`, text: String(k), onclick: () => choose(n === k ? null : k) }));
+    if (editing) {
+      let done = false;
+      const input = h("input", { class: "sc-in", type: "number", min: "5", max: String(MAX_SPEAKERS), inputmode: "numeric",
+        value: n > 4 ? String(n) : "", placeholder: "5+", "aria-label": `Number of speakers, 5 to ${MAX_SPEAKERS}` });
+      const finish = (save) => {
+        if (done) return; done = true;
+        const raw = input.value.trim();
+        if (!save || (raw === "" && !(n > 4))) { editing = false; paint(); return; }  // nothing typed: leave it
+        const v = parseInt(raw, 10);
+        choose(Number.isFinite(v) ? Math.max(1, Math.min(MAX_SPEAKERS, v)) : null);
+      };
+      input.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") { ev.preventDefault(); finish(true); }
+        else if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); finish(false); }
+      });
+      input.addEventListener("blur", () => finish(true));
+      btns.push(input);
+      opts.replaceChildren(...btns);
+      input.focus(); input.select();
+      return;
+    }
+    btns.push(h("button", {
+      class: "sc-b more" + (n > 4 ? " on" : ""), type: "button", role: "radio", "aria-checked": String(n > 4), disabled: off,
+      title: n > 4 ? `${n} expected. Click to change or clear` : "Five or more", "aria-label": n > 4 ? `${n} speakers` : "Five or more speakers",
+      text: n > 4 ? String(n) : "+", onclick: () => { editing = true; paint(); } }));
+    opts.replaceChildren(...btns);
   };
-  return [
-    { header: "People in this meeting" },
-    ...(S.people.length
-      ? S.people.map((p) => ({ label: p.name, checked: cur.ids.includes(p.id), keep: true, onclick: toggle(p.id) }))
-      : [{ label: "No voice profiles yet", sub: "Add people in the People list first", disabled: true }]),
-    "-",
-    { node: stepper(cur.n, (n) => setRecPeople(recPeople().ids, n)) },
-    menuHint("Only the chosen people are recognised. Choose nobody to match everyone."),
-  ];
+  el.setValue = (v) => { v = v || null; if (v === n) return; n = v; if (!editing) paint(); };
+  el.setDisabled = (v) => { v = !!v; if (v === off) return; off = v; if (!editing) paint(); };
+  paint();
+  return el;
+}
+
+/* The "+ Add" menu: people from People, then a field for a new person (a guest: a name, no voice sample yet).
+   `part` is {profiles, guests}; `act` has `person(id)` and `guest(name)`; `extra` items go below. */
+function addMenuItems(part, act, extra = []) {
+  const inList = new Set(part.profiles || []);
+  const free = S.people.filter((p) => !inList.has(p.id));
+  const items = [{ header: "Add someone to this meeting" }];
+  if (free.length) items.push(...free.map((p) => ({ label: p.name, icon: "plus", onclick: () => act.person(p.id) })));
+  else items.push({ label: S.people.length ? "Everyone in People is here" : "No saved voices yet", disabled: true });
+  items.push("-", { header: "New person (no voice sample yet)" }, { node: newPersonForm(act) }, ...extra);
+  return items;
+}
+function newPersonForm(act) {
+  const input = h("input", { class: "text", type: "text", maxlength: String(60), placeholder: "Name", "aria-label": "Name of the new person", autocomplete: "off" });
+  return h("form", { class: "mnew", onsubmit: (ev) => {
+    ev.preventDefault();
+    const name = input.value.replace(/\s+/g, " ").trim();
+    if (!name) { input.focus(); return; }
+    closeMenu();
+    const known = S.people.find((p) => sameName(p.name, name));  // already in People: that is the person, not a guest
+    if (known) act.person(known.id); else act.guest(name);
+  } }, input, h("button", { class: "btn small primary", type: "submit", text: "Add" }));
+}
+function showAddMenu(anchor, build) {
+  showMenu(anchor, build);
+  if (openMenu && !openMenu.el.querySelector(".mi:not(:disabled)")) {  // nobody to pick: go to the name field
+    const f = openMenu.el.querySelector(".mnew input");
+    if (f) f.focus({ preventScroll: true });
+  }
+}
+
+// ---- the dock row: before recording (remembered per subfolder) and during it (the running meeting)
+
+const recWhoKey = () => `steno-ppl-${S.sel}-${S.sel === "inbox" ? "" : recType(S.sel)}`;
+function recWho() {
+  let v = null;
+  try { v = JSON.parse(remember(recWhoKey()) || "null"); } catch (e) { /* bad prefs */ }
+  const ids = v && Array.isArray(v.p) ? v.p.filter((x) => typeof x === "string") : [];
+  const guests = v && Array.isArray(v.g) ? v.g.filter((x) => typeof x === "string") : [];
+  const n = v && Number.isInteger(v.n) && v.n >= 1 && v.n <= MAX_SPEAKERS ? v.n : null;
+  if (!peopleStamp) return { ids, guests, n };
+  // a guest whose name is in People by now (their voice was saved) is that person, not a guest
+  const same = (g) => S.people.find((p) => sameName(p.name, g));
+  const known = [...new Set([...ids, ...guests.map((g) => (same(g) || {}).id).filter(Boolean)])].filter((id) => personById(id));
+  return { ids: known, guests: guests.filter((g) => !same(g)), n };
+}
+function setRecWho(ids, guests, n) {
+  remember(recWhoKey(), ids.length || guests.length || n ? JSON.stringify({ p: ids, g: guests, n }) : null);
+}
+
+/* What the dock row shows: the running meeting's participants while recording (fetched, kept in S.live), else the
+   choice remembered for the next one. `disabled` while starting or stopping. */
+function whoState() {
+  const r = S.status.recorder || {}, st = r.state || "idle";
+  if ((st === "recording" || st === "stopping") && r.session) {
+    const part = S.live && S.live.session === r.session ? S.live.part : null;
+    return { live: true, session: r.session, ready: !!part, disabled: st !== "recording",
+      ids: part ? part.profiles : [], guests: part ? (part.guests || []) : [], n: part ? part.count : null };
+  }
+  const c = recWho();
+  return { live: false, ready: true, disabled: st === "starting", ids: c.ids, guests: c.guests, n: c.n };
+}
+
+const WHO = { ctl: null, chips: null, key: "", asked: null, waiting: false };
+async function refreshLiveWho() {
+  const r = S.status.recorder || {};
+  if (!r.session || !(r.state === "recording" || r.state === "stopping")) { S.live = null; return; }
+  const sid = r.session;
+  try {
+    const d = await api("GET", `/api/sessions/${enc(sid)}/participants`);
+    S.live = { session: sid, part: d.participants };
+  } catch (e) { /* the row stays as it was */ }
+  renderWho();
+}
+
+/* A change of the dock row: `patch` is what the participants API takes (add, remove, add_guest, remove_guest,
+   count). Before recording it only changes the remembered choice; while recording it is written to the meeting. */
+async function whoChange(patch) {
+  const st = whoState();
+  if (st.disabled) return;
+  if (!st.live) {
+    const cur = recWho();
+    let ids = cur.ids, guests = cur.guests, n = cur.n;
+    if (patch.add && !ids.includes(patch.add)) ids = [...ids, patch.add];
+    if (patch.remove) ids = ids.filter((x) => x !== patch.remove);
+    if (patch.add_guest && !guests.some((g) => sameName(g, patch.add_guest))) guests = [...guests, patch.add_guest];
+    if (patch.remove_guest) guests = guests.filter((g) => !sameName(g, patch.remove_guest));
+    if ("count" in patch) n = patch.count;
+    setRecWho(ids, guests, n);
+    renderWho();
+    return;
+  }
+  const res = await guarded(() => api("POST", `/api/sessions/${enc(st.session)}/participants`, patch));
+  if (res) {
+    S.live = { session: st.session, part: res.participants };
+    const m = S.feed.get(st.session);
+    if (m && m.detail) { m.detail.participants = res.participants; updatePeople(m); }
+  }
+  renderWho();
+}
+
+function whoChip(name, guest, onRemove, disabled) {
+  const kids = [h("i", { class: "pc-dot" }), h("span", { class: "pc-name", text: name })];
+  if (guest) kids.push(h("span", { class: "pc-tag", text: "guest" }));
+  kids.push(h("button", { class: "pc-x", type: "button", disabled, title: `Take ${name} out of this meeting`, "aria-label": `Remove ${name}`, onclick: onRemove }, icon("x")));
+  return h("span", { class: "pchip who" + (guest ? " guest" : ""),
+    title: guest ? `${name} is a guest: no saved voice. With guests listed, only the listed people are recognised.` : `${name} is in this meeting` }, ...kids);
+}
+
+function renderWho() {
+  const box = $("dock-who");
+  if (!box || !S.sel) return;
+  const st = whoState();
+  const proj = curProject();
+  const off = st.disabled || !!(proj && proj.archived);
+  if (st.live && !st.ready && WHO.asked !== st.session) { WHO.asked = st.session; refreshLiveWho(); }
+  if (!st.live) WHO.asked = null;
+  if (!WHO.ctl) {
+    WHO.ctl = countControl(st.n, (n) => whoChange({ count: n }));
+    WHO.chips = h("div", { class: "who-chips" });
+    box.replaceChildren(WHO.ctl, WHO.chips);
+  }
+  WHO.ctl.setValue(st.n);
+  WHO.ctl.setDisabled(off || (st.live && !st.ready));
+  const people = st.ids.map((id) => ({ id, name: (personById(id) || {}).name })).filter((p) => p.name);
+  if (people.length < st.ids.length && !WHO.waiting) {  // names not loaded yet
+    WHO.waiting = true;
+    ensurePeople().then(() => { WHO.waiting = false; renderWho(); });
+  }
+  const key = JSON.stringify([st.live, off, people, st.guests]);
+  if (key === WHO.key) return;
+  WHO.key = key;
+  const add = h("button", { class: "pchip add", type: "button", "aria-haspopup": "menu", disabled: off,
+    title: "Add people from People, or a new person by name" },
+  icon("plus"), h("span", { text: people.length || st.guests.length ? "Add" : "Add people" }));
+  add.addEventListener("click", () => ensurePeople().then(() => showAddMenu(add, () => {
+    const now = whoState();
+    return addMenuItems({ profiles: now.ids, guests: now.guests }, {
+      person: (id) => guarded(() => whoChange({ add: id })),
+      guest: (name) => guarded(() => whoChange({ add_guest: name })) });
+  })));
+  WHO.chips.replaceChildren(
+    ...people.map((p) => whoChip(p.name, false, () => guarded(() => whoChange({ remove: p.id })), off)),
+    ...st.guests.map((g) => whoChip(g, true, () => guarded(() => whoChange({ remove_guest: g })), off)),
+    add);
 }
 
 // in the meeting head
 async function changePeople(m, body) {
-  const res = await api("POST", `/api/sessions/${encodeURIComponent(m.info.session)}/participants`, body);
+  const res = await api("POST", `/api/sessions/${enc(m.info.session)}/participants`, body);
   m.detail.participants = res.participants;
   updatePeople(m);
 }
 
-async function addPerson(m, id) {
-  const part = m.detail.participants || { profiles: [] };
-  if (part.profiles.length) return changePeople(m, { add: id });
-  // The list was "everybody". Starting one narrows recognition to it, so the people already
-  // recognised in this meeting go in too (or they would stop being matched).
-  const known = peopleOf(m).filter((p) => p.kind === "speaker" && !p.unknown)
-    .map((p) => personById(p.pid) || S.people.find((x) => sameName(x.name, p.name))).filter(Boolean).map((x) => x.id);
-  return changePeople(m, { profiles: [...new Set([...known, id])] });
-}
-
 function addPersonMenu(m) {
-  const part = m.detail.participants || { profiles: [], count: null };
-  const inList = new Set(part.profiles);
-  const free = S.people.filter((p) => !inList.has(p.id));
-  const items = [{ header: "Add a person to this meeting" }];
-  if (!S.people.length) items.push({ label: "No voice profiles yet", sub: "Add people in the People list first", disabled: true });
-  else if (!free.length) items.push({ label: "Everyone is already here", disabled: true });
-  else items.push(...free.map((p) => ({ label: p.name, icon: "plus", onclick: () => guarded(() => addPerson(m, p.id)) })));
-  items.push("-", { node: stepper(part.count || null, (n) => guarded(() => changePeople(m, { count: n }))) });
-  if (!part.profiles.length) items.push(menuHint("Until someone is added, every saved voice can be recognised. Adding people limits it to them."));
-  return items;
+  const part = m.detail.participants || { profiles: [], guests: [], count: null };
+  return addMenuItems(part, {
+    person: (id) => guarded(() => changePeople(m, { add: id })),
+    guest: (name) => guarded(() => changePeople(m, { add_guest: name })),
+  }, ["-", { header: "Speakers expected" },
+    { node: countControl(part.count || null, (n) => guarded(() => changePeople(m, { count: n }))) }]);
 }
 
 // ---------------------------------------------------------------- naming speakers
@@ -2878,11 +3245,14 @@ async function openNamer(m, row, seg) {
   };
   input.addEventListener("input", sync);
   save.addEventListener("change", () => { touched = true; });
-  // people chosen for this meeting who have not been heard yet: one click puts their name in
+  // people and guests chosen for this meeting who have not been heard yet: one click puts their name in.
+  // A guest has no profile: the name is only a label (the box stays off; their voice can be saved after the meeting).
   const waiting = peopleOf(m).filter((p) => p.kind === "waiting");
   const picks = waiting.length ? h("div", { class: "namer-pick" }, h("span", { class: "np-l", text: "Is it" }),
-    ...waiting.map((p) => h("button", { class: "pchip pick", type: "button", title: `Name this speaker ${p.name} and add the voice to their profile`,
-      onclick: () => { input.value = p.name; touched = false; sync(); input.focus(); } }, h("span", { class: "pc-name", text: p.name })))) : null;
+    ...waiting.map((p) => h("button", { class: "pchip pick" + (p.guest ? " guest" : ""), type: "button",
+      title: p.guest ? `Name this speaker ${p.name} (a guest: no voice profile; you can save the voice after the meeting)` : `Name this speaker ${p.name} and add the voice to their profile`,
+      onclick: () => { input.value = p.name; touched = !!p.guest; save.checked = false; sync(); input.focus(); } },
+    h("span", { class: "pc-name", text: p.name }), p.guest ? h("span", { class: "pc-tag", text: "guest" }) : null))) : null;
   const form = h("form", { class: "namer", onsubmit: async (ev) => {
     ev.preventDefault();
     const name = input.value.trim();
@@ -3156,12 +3526,16 @@ function handleEvent(name, data) {
       S.unknown.add(data.session);  // a new meeting we have not listed yet (or one of another project)
       scheduleFeed();
     }
+  } else if (name === "refined") {  // lines the refine pass went through (even when the text stayed)
+    const m = S.feed.get(data.session);
+    if (m && m.detail) markRefined(m, data.seqs);
   } else if (name === "revision") {
     const m = S.feed.get(data.session);
     if (m && m.detail) reviseSegment(m, data.seq, data.text);
   } else if (name === "job") {
     onJob(data);
   } else if (name === "participants") {
+    if ((S.status.recorder || {}).session === data.session) refreshLiveWho();  // the dock row follows the running meeting
     const m = S.feed.get(data.session);
     if (m && m.detail) {
       api("GET", `/api/sessions/${encodeURIComponent(data.session)}/participants`)
@@ -3179,6 +3553,7 @@ function handleEvent(name, data) {
   } else if (name === "settings") {
     applyLook(data);
     if (typeof data.auto_title === "boolean") setAutoTitleDefault(data.auto_title);
+    if (typeof data.show_live_text === "boolean") setShowLive(data.show_live_text);
   } else if (name === "sessions" || name === "projects") {
     scheduleProjects(); scheduleFeed();
   }
@@ -3318,6 +3693,7 @@ function init() {
   window.addEventListener("load", markBrowserMode);
   window.addEventListener("pywebviewready", () => { markBrowserMode(); applyLook(); renderSide(); });
   fillIcons();
+  initLang();
   initResizer();
   $("btn-addmenu").addEventListener("click", () => guarded(newProject));
   $("empty-new").addEventListener("click", () => guarded(newProject));
@@ -3346,7 +3722,6 @@ function init() {
   $("rec-title").addEventListener("input", renderAutoTitle);
   window.addEventListener("focus", () => fetchLlm(false));  // cheap: the server keeps the answer for a minute
   $("rec-type").addEventListener("click", () => { if (S.sel && S.sel !== "inbox") showMenu($("rec-type"), typeMenuItems); });
-  $("btn-people").addEventListener("click", () => ensurePeople().then(() => showMenu($("btn-people"), recPeopleMenu)));
   $("rec-folder").addEventListener("click", recFolderClick);
   $("rec-title").addEventListener("keydown", (ev) => { if (ev.key === "Enter") startRecording(); });
   $("feed").addEventListener("scroll", onScroll, { passive: true });
@@ -3367,9 +3742,12 @@ function init() {
       const set = (await api("GET", "/api/settings")).settings;
       applyLook(set);
       if (typeof set.auto_title === "boolean") setAutoTitleDefault(set.auto_title);
+      S.showLive = set.show_live_text !== false;
+      S.onboarded = set.onboarded !== false;
+      if (!S.onboarded) showIntro();  // first start (also once for settings files from before the introduction existed)
     } catch (e) { /* defaults */ }
     fetchLlm(false);
-    ensurePeople().then(() => renderPeopleBtn());
+    ensurePeople().then(() => renderWho());
   });
   connect();
 }

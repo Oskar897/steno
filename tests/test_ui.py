@@ -699,23 +699,27 @@ def test_participants_api_add_remove_count_and_validation(make_ui):
     sid = writer.dir.name
     alice, bob = fake_person("Alice", 0), fake_person("Bob", 1)
     url = f"/api/sessions/{sid}/participants"
-    assert c.get(url) == (200, {"participants": {"profiles": [], "count": None}})
-    assert c.get(f"/api/sessions/{sid}")[1]["participants"] == {"profiles": [], "count": None}
+    nobody = {"profiles": [], "guests": [], "count": None}
+    assert c.get(url) == (200, {"participants": nobody})
+    assert c.get(f"/api/sessions/{sid}")[1]["participants"] == nobody
 
     status, res = c.post(url, {"add": alice.id})
-    assert status == 200 and res["participants"] == {"profiles": [alice.id], "count": None}
+    assert status == 200
+    assert res["participants"] == {"profiles": [alice.id], "guests": [], "count": None}
     assert c.post(url, {"add": alice.id})[1]["participants"]["profiles"] == [alice.id]
     res = c.post(url, {"add": bob.id, "count": 3})[1]
-    assert res["participants"] == {"profiles": [alice.id, bob.id], "count": 3}
+    assert res["participants"] == {"profiles": [alice.id, bob.id], "guests": [], "count": 3}
     assert c.post(url, {"remove": alice.id})[1]["participants"] == {
-        "profiles": [bob.id], "count": 3}
-    assert c.post(url, {"count": None})[1]["participants"] == {"profiles": [bob.id], "count": None}
+        "profiles": [bob.id], "guests": [], "count": 3}
+    assert c.post(url, {"count": None})[1]["participants"] == {
+        "profiles": [bob.id], "guests": [], "count": None}
     assert c.get(url)[1]["participants"]["profiles"] == [bob.id]
     data = json.loads((writer.dir / "participants.json").read_text(encoding="utf-8"))
-    assert data == {"v": 1, "profiles": [bob.id], "count": None}  # ids only, nothing biometric
+    # ids and names only, nothing biometric
+    assert data == {"v": 1, "profiles": [bob.id], "guests": [], "count": None}
 
     res = c.post(url, {"profiles": [alice.id, bob.id, alice.id]})[1]  # replace the whole list
-    assert res["participants"] == {"profiles": [alice.id, bob.id], "count": None}
+    assert res["participants"] == {"profiles": [alice.id, bob.id], "guests": [], "count": None}
     assert c.post(url, {"profiles": []})[1]["participants"]["profiles"] == []  # back to everybody
     assert c.post(url, {"profiles": [alice.id, "deadbeef"]})[0] == 400
     assert c.post(url, {"profiles": "alice"})[0] == 400
@@ -749,7 +753,7 @@ def test_record_start_writes_the_participants_and_validates_them(make_ui):
     assert status == 200
     sid = wait_for(lambda: c.get("/api/status")[1]["recorder"]["session"])
     assert c.get(f"/api/sessions/{sid}/participants")[1]["participants"] == {
-        "profiles": [alice.id, bob.id], "count": 4}
+        "profiles": [alice.id, bob.id], "guests": [], "count": 4}
     # still changeable while the meeting runs
     assert c.post(f"/api/sessions/{sid}/participants", {"remove": bob.id})[0] == 200
     c.post("/api/record/stop")
@@ -762,7 +766,7 @@ def test_record_start_without_participants_writes_no_file(make_ui):
     sid = wait_for(lambda: c.get("/api/status")[1]["recorder"]["session"])
     assert not (paths.sessions_dir() / sid / "participants.json").exists()
     assert c.get(f"/api/sessions/{sid}/participants")[1]["participants"] == {
-        "profiles": [], "count": None}
+        "profiles": [], "guests": [], "count": None}
     c.post("/api/record/stop")
     wait_for(lambda: c.get("/api/status")[1]["recorder"]["state"] == "idle")
 

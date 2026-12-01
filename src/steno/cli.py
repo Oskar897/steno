@@ -183,17 +183,18 @@ def _run_engine(
     cfg: Config, sources, speaker_labels=None, *, finite: bool, keep_audio: bool = False,
     auto_finalize: bool = False,
 ) -> int:
-    from steno.asr import create_transcriber
     from steno.engine import Engine
+    from steno.language import create_live
     from steno.refine import create_refine_models
     from steno.speakers import SpeakerError, create_embedder
 
-    transcriber = create_transcriber(cfg.asr)
+    transcriber, timeline = create_live(cfg.asr)
     embedder = create_embedder(cfg.speakers) if cfg.speakers.enabled else None
-    refine = create_refine_models(cfg)
+    refine = create_refine_models(cfg, timeline)
     engine = Engine(cfg, transcriber, sources, speaker_labels=speaker_labels, embedder=embedder,
                     keep_audio=keep_audio, refine_transcriber=refine.transcriber,
-                    refine_fallback=refine.fallback, refine_diarizer=refine.diarizer)
+                    refine_fallback=refine.fallback, refine_diarizer=refine.diarizer,
+                    timeline=timeline)
     engine.subscribe(lambda seg: print(_fmt_segment(seg), flush=True))
     print(f"Loading model {transcriber.name} ...", file=sys.stderr, flush=True)
     try:

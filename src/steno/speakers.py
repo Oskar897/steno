@@ -541,6 +541,7 @@ class SpeakerTracker:
             [], cfg.cluster_match_threshold, cfg.cluster_match_margin
         )
         self._bound: dict[str, tuple[str, str]] = {}  # cluster id -> (profile id, name)
+        self._part = Participants()  # the session's participant list as last read
         self._pools: dict[str, _Pool] = {}  # cluster id or "P:<id>" -> its windows
         self._maybe_reload(force=True)
 
@@ -559,6 +560,7 @@ class SpeakerTracker:
             part_sig = participants.signature(self.participants_dir)
             if part_sig is not None:
                 part = participants.read(self.participants_dir)
+        self._part = part
         # Expected number of speakers caps the session clusters; without it the config does.
         self.clusterer.max_speakers = part.count or self.cfg.max_speakers
         if self.store is None:
@@ -673,6 +675,38 @@ class SpeakerTracker:
             self._pool_move(cid, PROFILE_PREFIX + pid)
             log.info("Speaker cluster %s matched enrolled profile %s (%.2f)", cid, pid, match.score)
 
+    def _assign_guests(self) -> None:
+        """Name a cluster after the one guest nobody has a name for yet (label layer only, no
+        profile is created and no voice is stored).
+
+        Only when it is unambiguous: exactly one listed guest is still unassigned, exactly one
+        cluster is neither bound to a person nor named (tentative ones count: they may still
+        become a speaker), that one is confirmed and holds at least ``cluster_match_s`` seconds
+        of speech, and the expected speaker count (when set) does not leave room for somebody
+        who is not listed. Otherwise the user assigns the guest
+        from the meeting head. A name given by hand is never replaced.
+        """
+        part = self._part
+        if self.labels is None or not part.guests:
+            return
+        data = self.labels.load()
+        taken = {str(e.get("name") or "").strip().casefold() for e in data["clusters"].values()}
+        taken |= {str(n).strip().casefold() for n in data["profiles"].values()}
+        waiting = [g for g in part.guests if g.casefold() not in taken]
+        if len(waiting) != 1:
+            return
+        if part.count and part.count > len(part.profiles) + len(part.guests):
+            return  # somebody unlisted is expected: this cluster could be them
+        free = [  # every cluster nobody has a name for: a tentative one counts, it may be a person
+            cid for cid in self.clusterer.cluster_ids
+            if cid not in self._bound and not (data["clusters"].get(cid) or {}).get("name")
+        ]
+        if (len(free) != 1 or not self.clusterer.confirmed(free[0])
+                or self.clusterer.speech_s(free[0]) < self.cfg.cluster_match_s):
+            return
+        self.labels.set_cluster_name(free[0], waiting[0], None)
+        log.info("Speaker cluster %s named after the guest %s", free[0], waiting[0])
+
     def _profile_label(self, match: Match) -> SpeakerLabel:
         assert match.profile is not None
         pid = match.profile.id
@@ -701,6 +735,7 @@ class SpeakerTracker:
         cid, score = self.clusterer.observe(emb, len(audio) / SAMPLE_RATE, segment)
         self._sync_labels()
         self._bind_clusters()
+        self._assign_guests()
         cid = self._canon(cid) or cid
         self._last[stream] = cid
         provisional = not cid.startswith(PROFILE_PREFIX)
@@ -797,6 +832,7 @@ class SpeakerTracker:
             self._pools.setdefault(cid, _Pool([])).add(emb, core)
         self._sync_labels()
         self._bind_clusters()
+        self._assign_guests()
         final = [self._canon(x) or x for x in final]
 
         turns = cut_turns(spans, final, dur, cfg.min_turn_s)
@@ -865,7 +901,7 @@ class SpeakerTracker:
             if added:
                 log.info("Profile %s: added %d voice sample(s) from this session", pid, added)
         if ask:
-            profile_updates.write(session_dir, pending)
+            profile_updates.write_people(session_dir, pending)
             if pending:
                 log.info("Voice profile update waits for confirmation: %d person(s)",
                          len(pending))
@@ -876,6 +912,7 @@ class SpeakerTracker:
         try:
             self._sync_labels()
             self._bind_clusters()
+            self._assign_guests()
         except Exception:
             log.exception("Could not record final speaker merges")
         try:
@@ -886,3 +923,20 @@ class SpeakerTracker:
             self.embeddings.close()
         if self.windows is not None:
             self.windows.close()
+        try:
+            self._offer_guest_voices()
+        except Exception:
+            log.exception("Could not keep the guests' voices for confirmation")
+
+    def _offer_guest_voices(self) -> None:
+        """Guests that a cluster was named after: keep their voice as a pending update (encrypted,
+        nothing is learnt until the user chooses). Needs the stores closed, so it runs last."""
+        cfg = self.profiles_cfg
+        session_dir = self._session_dir()
+        if cfg is None or cfg.update == "off" or session_dir is None:
+            return
+        from steno import ops  # lazy: ops imports this module
+
+        guests = list(participants.read(session_dir).guests)
+        if guests:
+            ops.sync_guest_voices(session_dir, guests, cfg.auto_update_min_s)

@@ -13,7 +13,7 @@ system) can consume Steno output without importing Steno.
   session.json         # metadata: started_at, ended_at, model, sources, stream_origins
   cursors/<consumer>.json   # read position per consumer, e.g. "claude"
   speakers.json        # speaker label layer: cluster/profile id -> display name
-  participants.json    # optional: who is in the meeting (profile ids, expected speaker count)
+  participants.json    # optional: who is in the meeting (profile ids, guest names, expected speaker count)
   labels.json          # optional refine overlay: seq -> speaker id (`steno refine`)
   final.jsonl          # optional `steno finalize` result: final transcript (see below)
   final.md             # human-readable mirror of final.jsonl
@@ -29,6 +29,13 @@ system) can consume Steno output without importing Steno.
   diar.bin             # ENCRYPTED incremental pyannote segmentation + local-speaker embeddings
   audio-mic.flac, audio-loopback.flac   # only with `steno record --keep-audio`
 ```
+
+`session.json` also records the meeting language (`steno.language`): `language` is the mode the
+meeting started with (`"sv"`, `"en"` or `"auto"`; sessions from before this have the config value,
+`"sv"` mostly) and `language_changes` is `[{"t": 312.4, "language": "en"}, ...]`: every change made
+while recording, `t` in session seconds (the same clock as line times). Live lines were decoded with
+the mode in force at their start time, and refine / `finalize` decode every time range with the
+mode that was active then. Absent `language_changes` = no change.
 
 `session.json` gets `stream_origins` (`{"mic": 0.04, ...}`) when the session ends: the time on
 the session clock at which each stream's first audio sample (and so `audio-<stream>.flac`)
@@ -393,28 +400,43 @@ while a recording still holds the file).
 
 ## Participants (`participants.json`)
 
-Plain JSON in the session directory, no biometric data: which enrolled people are expected in
-the meeting and how many speakers there should be. The desktop app writes it when a recording
+Plain JSON in the session directory, no biometric data: which people are expected in the
+meeting and how many speakers there should be. The desktop app writes it when a recording
 starts with people chosen, and the user can change it during and after the meeting. It is
-optional: a missing file, an empty list or a damaged file all mean "anybody".
+optional: a missing file, no entries or a damaged file all mean "anybody".
 
 ```json
-{"v": 1, "profiles": ["1a2b3c4d", "5e6f7a8b"], "count": 4}
+{"v": 1, "profiles": ["1a2b3c4d", "5e6f7a8b"], "guests": ["Dana"], "count": 4}
 ```
 
 - `profiles`: voice profile ids (8 hex characters, the id of `profiles/<id>.bin`, up to 50).
   Names come from the profile store / `speakers.json`, never from this file.
+- `guests`: names of people who are in the meeting but have no voice profile (up to 20, each
+  1-60 characters: letters, digits, spaces and `.,'()-`; whitespace is collapsed, duplicates
+  ignoring case are dropped, anything else is dropped on read). Names only, never a voice. A
+  guest is *assigned* once a live speaker cluster is named after them (`speakers.json`, no
+  `profile_id`); until then the app shows a waiting chip. Files written before this key existed
+  read as no guests.
 - `count`: expected number of speakers, guests included (1-20), or `null`. It may be larger than
-  the list.
+  the lists.
 - Live recognition (`SpeakerTracker`) reads the file every few seconds (`reload_interval_s`, and
   only reloads profiles when its modification time or size changed). With a non-empty list,
   windows and clusters are matched against those profiles only; other enrolled people can only
-  appear as anonymous `S<n>` speakers. `count` replaces `[speakers] max_speakers` as the cap on
+  appear as anonymous `S<n>` speakers. Guests count as entries: a list of guests only narrows
+  matching to *no* profile at all, so a stranger is never taken for an unrelated enrolled person.
+  The tracker also names a cluster after a guest by itself (label layer only, no profile and no
+  voice is stored) when it is unambiguous: exactly one guest is unassigned, exactly one cluster
+  is neither bound to a person nor named (tentative clusters count), it is confirmed and holds
+  `cluster_match_s` seconds of speech, and `count` (when set) does not exceed profiles plus
+  guests. A name given by hand is never replaced. `count` replaces `[speakers] max_speakers` as the cap on
   session clusters (without `count` the config value stays the upper bound).
 - `steno finalize` uses `count` as the number of speakers when none is given (an explicit
   number wins) and matches the profile store restricted to the list. `final.json` records the
   number actually used in `num_speakers`.
-- Naming a speaker as an enrolled person adds that person to a non-empty list.
+- Naming a speaker as an enrolled person adds that person to a non-empty list (and takes a
+  guest of the same name out of it). Adding a person or guest to a meeting without any entry
+  starts a list with the people the meeting already recognised in it, or they would stop
+  matching.
 - Writes are atomic (temp file + replace) and read-modify-write inside the app.
 
 ## Biometric data
@@ -447,6 +469,18 @@ encryption is unavailable and Steno refuses to store them, unless
   the profile (`ProfileStore.add_embeddings`, tag `auto:<session id>`) or discards them, and
   deletes the data of everyone it handled; data of a deleted person is dropped, and deleting the
   meeting deletes both files with the session folder.
+  A *guest* of `participants.json` that a speaker was named after (automatically or by hand,
+  label only) can be pending too, unless `update = "off"` (it is never applied without the
+  user's choice, also with `update = "auto"`): the entry has `"guest": true`, the id
+  `g` + 8 hex digits of the name (SHA-1 of the case-folded name; the `.bin` key is
+  `emb_<id>` as for people) and `reason` (empty, or why it cannot be applied: less than
+  `[profiles] auto_update_min_s` seconds of speech or fewer than 3 windows). Its samples are the
+  window embeddings (`windows.bin`) of the lines of that speaker (of the final speaker's turns
+  when it was named in the final transcript), outliers dropped, at most 30 diverse ones. Applying
+  creates a profile with the guest's name from them (tag: the session id), or extends the profile
+  that has the name by now (the listing then has `existing`); the guest leaves `participants.json`
+  `guests`, the profile joins `profiles` and the named speaker is tied to the profile in
+  `speakers.json`. Skipping discards the samples; the name label stays.
 - `embeddings.bin`: seq -> embedding for each line that was long enough to embed
   (`min_embed_s`; the normalised mean of the line's window embeddings), flushed every
   20 lines and at the end of the session. `steno name` learns from these.

@@ -17,6 +17,7 @@ import numpy as np
 from steno import labels, projects
 from steno.config import Config
 from steno.engine import Engine
+from steno.language import DEFAULT_MODE, check_mode, mode_of
 from steno.participants import Participants
 from steno.transcript import Segment
 from steno.ui.events import EventBus
@@ -38,18 +39,18 @@ class RecorderError(RuntimeError):
 
 def default_engine_factory(cfg: Config, keep_audio: bool, mic: bool, loopback: bool) -> Engine:
     """Same wiring as ``steno record`` (``steno.cli._run_engine``)."""
-    from steno.asr import create_transcriber
     from steno.audio import create_capture_sources
+    from steno.language import create_live
     from steno.refine import create_refine_models
     from steno.speakers import create_embedder
 
-    transcriber = create_transcriber(cfg.asr)
+    transcriber, timeline = create_live(cfg.asr)  # cfg.asr.language = this meeting's language
     embedder = create_embedder(cfg.speakers) if cfg.speakers.enabled else None
     sources = create_capture_sources(mic=mic, loopback=loopback)
-    refine = create_refine_models(cfg)
+    refine = create_refine_models(cfg, timeline)
     return Engine(cfg, transcriber, sources, embedder=embedder, keep_audio=keep_audio,
                   refine_transcriber=refine.transcriber, refine_fallback=refine.fallback,
-                  refine_diarizer=refine.diarizer)
+                  refine_diarizer=refine.diarizer, timeline=timeline)
 
 
 # --------------------------------------------------------------------------- level meter
@@ -134,6 +135,7 @@ class Recorder:
         self.last_segment_at: float | None = None
         self.segments = 0
         self.paused = False
+        self.language = mode_of(cfg.asr.language) or DEFAULT_MODE  # of the current / next meeting
         self.project: projects.Project | None = None
         self.mtype: str | None = None  # subfolder within the project
         self.notice: str | None = None  # e.g. the subfolder's folder was missing
@@ -146,6 +148,8 @@ class Recorder:
         self._engine: Engine | None = None
         self._unsubscribe: Callable[[], None] | None = None
         self._unsubscribe_rev: Callable[[], None] | None = None
+        self._unsubscribe_checked: Callable[[], None] | None = None
+        self._refined: set[int] = set()  # lines the refine pass has been through (this meeting)
         self._t0: float | None = None
         self._levels: dict[str, _Level] = {}
         self._stop_thread: threading.Thread | None = None
@@ -176,6 +180,9 @@ class Recorder:
                 "paused": self.paused,
                 "project": self.project.id if self.project is not None else None,
                 "type": self.mtype,
+                "language": self.language,
+                "language_loading": bool(getattr(engine, "language_loading", False)),
+                "finishing": engine.finishing() if hasattr(engine, "finishing") else None,
                 "auto_title": self.auto_title,
                 "error": self.error,
                 "notice": self.notice,
@@ -196,7 +203,8 @@ class Recorder:
     def start(self, *, keep_audio: bool, mic: bool, loopback: bool,
               project: projects.Project | None = None, title: str | None = None,
               mtype: str | None = None, auto_title: bool = False,
-              folder: str | None = None, participants: Participants | None = None) -> None:
+              folder: str | None = None, participants: Participants | None = None,
+              language: str | None = None) -> None:
         if not (mic or loopback):
             raise RecorderError("nothing to record: enable the microphone or system audio")
         with self._lock:
@@ -211,7 +219,9 @@ class Recorder:
             self.sources = [n for n, on in (("mic", mic), ("loopback", loopback)) if on]
             self.speaker = ""
             self.segments = 0
+            self._refined = set()
             self.paused = False
+            self.language = check_mode(language) if language else self.language
             self.project = project
             self.mtype = mtype
             self.notice = None
@@ -231,16 +241,19 @@ class Recorder:
 
     def _start_worker(self, keep_audio: bool, mic: bool, loopback: bool) -> None:
         try:
-            engine = self._factory(self._cfg, keep_audio, mic, loopback)
+            cfg = dc_replace(self._cfg, asr=dc_replace(self._cfg.asr, language=self.language))
+            engine = self._factory(cfg, keep_audio, mic, loopback)
             engine.sources = [_TappedSource(s, self._on_chunk, lambda: self.paused)
                               for s in engine.sources]
             if self._participants is not None and (
-                    self._participants.profiles or self._participants.count):
+                    self._participants.restricts or self._participants.count):
                 engine.participants = self._participants
             self._engine = engine  # segment callbacks need it from the first line on
             self._unsubscribe = engine.subscribe(self._on_segment)
             if hasattr(engine, "subscribe_revisions"):
                 self._unsubscribe_rev = engine.subscribe_revisions(self._on_revision)
+            if hasattr(engine, "subscribe_refined"):
+                self._unsubscribe_checked = engine.subscribe_refined(self._on_refined)
             session_dir = engine.start()  # loads the models: can take a while
         except Exception as exc:
             log.exception("Could not start recording")
@@ -286,6 +299,20 @@ class Recorder:
             if self.paused:
                 raise RecorderError("already paused")
             self.paused = True
+        self._publish_status()
+
+    def set_language(self, mode: str) -> None:
+        """Change the language of the meeting being recorded (applies from now on)."""
+        mode = check_mode(mode)
+        with self._lock:
+            if self.state != "recording":
+                raise RecorderError("not recording")
+            engine = self._engine
+        if engine is None or not getattr(engine, "can_switch_language", False):
+            raise RecorderError("this meeting's speech model cannot switch language")
+        engine.set_language(mode)
+        with self._lock:
+            self.language = mode
         self._publish_status()
 
     def set_auto_title(self, on: bool) -> None:
@@ -405,8 +432,19 @@ class Recorder:
         session = engine.session_id if engine is not None else self.session_id
         self._bus.publish("revision", {"session": session, "seq": seg.seq, "text": seg.text})
 
+    def _on_refined(self, seqs: list[int]) -> None:
+        """Lines the refine pass has been through, changed or not: the page may show them even
+        with "Show live text" off."""
+        self._refined.update(seqs)
+        engine = self._engine
+        session = engine.session_id if engine is not None else self.session_id
+        self._bus.publish("refined", {"session": session, "seqs": list(seqs)})
+
+    def refined_seqs(self) -> set[int]:
+        return set(self._refined)
+
     def _drop_subscriptions(self) -> None:
-        for name in ("_unsubscribe", "_unsubscribe_rev"):
+        for name in ("_unsubscribe", "_unsubscribe_rev", "_unsubscribe_checked"):
             fn = getattr(self, name)
             if fn is not None:
                 fn()
@@ -416,7 +454,8 @@ class Recorder:
         self._bus.publish("status", {"recorder": self.snapshot()})
 
 
-def segment_dict(seg: Segment, *, with_words: bool = False) -> dict[str, Any]:
+def segment_dict(seg: Segment, *, with_words: bool = False,
+                 refined: bool | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {
         "seq": seg.seq,
         "t_start": seg.t_start,
@@ -427,6 +466,8 @@ def segment_dict(seg: Segment, *, with_words: bool = False) -> dict[str, Any]:
         "provisional": bool(seg.provisional),
         "text": seg.text,
         "lang": seg.lang,
+        # the refine pass has been through this line (a revision exists, or ``refined`` says so)
+        "refined": seg.rev is not None if refined is None else refined,
     }
     if with_words and seg.words:
         out["words"] = seg.words

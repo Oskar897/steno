@@ -422,6 +422,13 @@ class SessionWriter:
         with self._lock:
             self._meta[key] = value
 
+    def write_meta(self) -> None:
+        """Write session.json now (for changes that must survive a crash before ``close``)."""
+        with self._lock:
+            if not self._closed:
+                atomic_write_text(
+                    self.dir / META_NAME, json.dumps(self._meta, indent=2) + "\n")
+
     def close(self) -> None:
         """Write ``ended_at`` and close files. Idempotent."""
         with self._lock:

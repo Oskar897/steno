@@ -13,7 +13,12 @@ loopback_speaker_label = "Remote"   # likewise
 backend = "faster-whisper"
 model = "KBLab/kb-whisper-small"   # chosen from scripts/benchmark_asr.py results
 compute_type = "int8"
-language = "sv"                    # "sv", "en" or "auto"
+# Default language of a meeting; the app's dock chooses per meeting (Sv | En | Auto) and
+# can switch while recording. "sv" = `model` with the initial_prompt below; "en" =
+# english_model with language "en" (no prompt); "auto" = both: each stretch is detected and
+# decoded by the matching model. Any other two-letter code runs `model` alone in that language.
+language = "sv"
+english_model = "Systran/faster-whisper-small"   # ~0.5 GB download on first use (en / auto)
 cpu_threads = 6
 beam_size = 1
 # Whisper initial_prompt, passed to every faster-whisper call (live and finalize); "" = none.
@@ -120,8 +125,12 @@ model = "KBLab/kb-whisper-medium"  # ~1.5 GB download on first use; ~0.65 s per 
                              # keeps English sentences inside Swedish speech (turbo dropped them)
 fallback_model = "KBLab/kb-whisper-small"  # used while far behind (back when caught up) and
                              # for the stop tail below; "" = none
-stop_budget_s = 25.0         # at stop: the rest goes to fallback_model when `model` would take
-                             # longer than this (estimated from its measured speed); 0 = never
+english_model = "Systran/faster-whisper-medium"  # ~1.5 GB download on first use; refines the English
+                             # parts of "en" / "auto" meetings (the fallback there: [asr] english_model)
+stop_budget_s = 0.0          # at stop: 0 = refine all that is left with `model`, however long it
+                             # takes (the transcript is never left as live drafts); > 0: the rest
+                             # goes to fallback_model when `model` would take longer than this
+                             # many seconds (estimated from its measured speed)
 detect_english = true        # [asr] language "sv": English 30 s chunks stay English instead of
                              # being translated (no extra cost); lone English sentences inside
                              # Swedish speech are still transcribed as Swedish
@@ -163,6 +172,7 @@ asr_mode = "refined"
 #   "thorough"  pyannote segmentation-3.0 + CAM++ over the kept audio (AMI: DER ~18 %,
 #               ~0.1 x the audio length). `steno finalize --thorough`.
 diarization = "fast"
+english_model = "Systran/faster-whisper-medium"  # the same for English time ranges (en / auto)
 asr_model = "KBLab/kb-whisper-medium"  # ~1.5 GB; 172 s Swedish+English test, whole file: WER 6 % vs 21 % (large-v3-turbo) and 22 % (kb-whisper-small)
 asr_beam_size = 5            # selective mode
 longform_beam_size = 1

@@ -26,6 +26,9 @@ from steno import (
     transcript,
 )
 from steno.config import Config
+from steno.language import LABELS as LANGUAGE_LABELS
+from steno.language import MODES as LANGUAGE_MODES
+from steno.language import LanguageTimeline, mode_of
 from steno.profiles import ProfileError, ProfileStore
 from steno.secure import SecureStorageError
 from steno.ui.enroll import DEFAULT_SECONDS, Enroller, EnrollError
@@ -306,6 +309,8 @@ class UiApp:
                 "llm_language": self.cfg.llm.language,
                 "post_auto": self.cfg.post.auto,
                 "speakers_enabled": self.cfg.speakers.enabled,
+                "languages": [{"id": m, "label": LANGUAGE_LABELS[m]} for m in LANGUAGE_MODES],
+                "default_language": mode_of(self.cfg.asr.language) or "sv",
             },
         }
 
@@ -321,6 +326,7 @@ class UiApp:
         auto_title = body.get("auto_title", settings.load().auto_title)
         if not all(isinstance(v, bool) for v in (mic, loopback, keep, auto_title)):
             raise ApiError(400, "mic, loopback, keep_audio and auto_title must be true or false")
+        language = self._language(body.get("language"), allow_none=True)
         pid = body.get("project")
         project = self._project(pid) if pid and pid != "inbox" else None
         title = body.get("title")
@@ -340,21 +346,62 @@ class UiApp:
         try:
             self.recorder.start(keep_audio=keep, mic=mic, loopback=loopback, project=project,
                                 title=title, mtype=mtype, auto_title=auto_title,
-                                folder=folder, participants=people)
+                                folder=folder, participants=people, language=language)
+        except RecorderError as exc:
+            raise ApiError(409, str(exc)) from exc
+        return {"recorder": self.recorder.snapshot()}
+
+    @staticmethod
+    def _language(value: Any, *, allow_none: bool = False) -> str | None:
+        if value is None and allow_none:
+            return None
+        if not isinstance(value, str) or value not in LANGUAGE_MODES:
+            raise ApiError(400, "language must be one of: " + ", ".join(LANGUAGE_MODES))
+        return value
+
+    def record_language(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Change the language of the meeting being recorded (``sv``, ``en`` or ``auto``)."""
+        language = self._language(body.get("language"))
+        try:
+            self.recorder.set_language(language)
         except RecorderError as exc:
             raise ApiError(409, str(exc)) from exc
         return {"recorder": self.recorder.snapshot()}
 
     def _participants_from(self, body: dict[str, Any]) -> participants.Participants | None:
-        """``participants`` (profile ids that exist) and ``speakers`` of a record/start body."""
+        """``participants`` (profile ids that exist), ``guests`` (names of people without a voice
+        profile) and ``speakers`` of a record/start body."""
         ids = body.get("participants")
         count = body.get("speakers")
-        if ids is None and count is None:
+        guests = body.get("guests")
+        if ids is None and count is None and guests is None:
             return None
         ids = self._id_list(ids, "participants") if ids is not None else []
         count = self._speaker_count(count) if count is not None else None
+        names = self._guest_list(guests) if guests is not None else []
         self._known_people(ids)
-        return participants.Participants(tuple(ids), count)
+        return participants.Participants(tuple(ids), count, tuple(names))
+
+    def _guest_name(self, value: Any) -> str:
+        """A guest's name, cleaned; 400 when it is not usable or already belongs to a person in
+        People (that person is added from the list instead)."""
+        name = participants.clean_guest(value)
+        if name is None:
+            raise ApiError(400, f"a guest's name is 1-{participants.MAX_GUEST_LEN} letters, "
+                                "digits or spaces")
+        found = self._store_call(lambda: self._store_factory().find_by_name(name))
+        if found is not None:
+            raise ApiError(400, f"{found.name} is already in People: add them from the list")
+        return name
+
+    def _guest_list(self, value: Any) -> list[str]:
+        if not isinstance(value, list) or len(value) > participants.MAX_GUESTS:
+            raise ApiError(400, "guests must be a list of names")
+        names: dict[str, str] = {}
+        for item in value:
+            name = self._guest_name(item)
+            names.setdefault(name.casefold(), name)
+        return list(names.values())
 
     @staticmethod
     def _id_list(value: Any, what: str) -> list[str]:
@@ -443,7 +490,7 @@ class UiApp:
         if "glossary" in body and not isinstance(body["glossary"], list | str):
             raise ApiError(400, "glossary must be a list of words")
         for key in ("auto_finalize", "auto_title", "auto_clean", "auto_summary", "auto_todo",
-                    "transparent", "mini_strip"):
+                    "transparent", "mini_strip", "onboarded", "show_live_text"):
             if key in body and not isinstance(body[key], bool):
                 raise ApiError(400, f"{key} must be true or false")
         if "theme" in body and body["theme"] not in settings.THEMES:
@@ -822,6 +869,8 @@ class UiApp:
                 segments, kind = cleaned, "clean"
         clean_info = clean.status(d)
         project = projects.project_of(d)
+        # while recording: lines the refine pass went through although their text stayed
+        refined = self.recorder.refined_seqs() if info.id == self.recorder.active_session() else ()
         return {
             "id": info.id,
             "title": projects.meeting_title(d),
@@ -831,12 +880,14 @@ class UiApp:
             "started_at": info.started_at,
             "ended_at": info.ended_at,
             "model": info.model,
+            "language": _language_info(d),
             "sources": info.sources,
             "recording": info.id == self.recorder.active_session(),
             "has_final": has_final,
             "has_audio": any(d.glob("audio-*.flac")),
             "view": kind,
-            "segments": [segment_dict(s) for s in segments],
+            "segments": [segment_dict(s, refined=s.rev is not None or s.seq in refined)
+                         for s in segments],
             # which labels the lines carry: "final" (finalize) or "live"; clean text keeps
             # the labels of the text it was made from
             "speaker_space": "final" if use_final else "live",
@@ -898,11 +949,18 @@ class UiApp:
                 raise ApiError(400, f"no such person: {pid}")
 
     def participants_set(self, session_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        """Replace the list (``profiles``), add or remove one person and/or set the expected
-        number of speakers; also while recording (live matching re-reads the file every few
-        seconds)."""
+        """Replace the lists (``profiles``, ``guests``), add or remove one person (``add``,
+        ``remove``: a person id) or guest (``add_guest``, ``remove_guest``: a name) and/or set
+        the expected number of speakers; also while recording (live matching re-reads the file
+        every few seconds)."""
         d = self._session_dir(session_id)
         add, remove, profiles = body.get("add"), body.get("remove"), body.get("profiles")
+        guests = self._guest_list(body["guests"]) if body.get("guests") is not None else None
+        add_guest = self._guest_name(body["add_guest"]) if body.get("add_guest") is not None \
+            else None
+        remove_guest = body.get("remove_guest")
+        if remove_guest is not None and not isinstance(remove_guest, str):
+            raise ApiError(400, "remove_guest must be a name")
         for value in (add, remove):
             if value is not None and (not isinstance(value, str)
                                       or not _PROFILE_ID_RE.match(value)):
@@ -916,12 +974,39 @@ class UiApp:
                 clear = True
             else:
                 count = self._speaker_count(body["count"])
-        if add is None and remove is None and profiles is None and count is None and not clear:
-            raise ApiError(400, "nothing to change: send profiles, add, remove or count")
+        if (add is None and remove is None and profiles is None and count is None and not clear
+                and guests is None and add_guest is None and remove_guest is None):
+            raise ApiError(400, "nothing to change: send profiles, guests, add, remove, "
+                                "add_guest, remove_guest or count")
+        if ((add is not None or add_guest is not None) and profiles is None and guests is None
+                and not participants.read(d).restricts):
+            # The list was "everybody". Starting one narrows recognition to it, so the people
+            # already recognised in this meeting go in too (or they would stop being matched).
+            profiles = self._recognised_people(d)
         current = participants.update(d, profiles=profiles, add=add, remove=remove, count=count,
-                                      clear_count=clear)
+                                      clear_count=clear, guests=guests, add_guest=add_guest,
+                                      remove_guest=remove_guest)
         self.bus.publish("participants", {"session": session_id})
         return {"participants": current.to_json()}
+
+    def _recognised_people(self, d: Path) -> list[str]:
+        """Ids of the enrolled people the meeting's lines (live and final) already show."""
+        from steno import finalize
+
+        ids: set[str] = set()
+        segments = labels.resolve_segments(d, transcript.read_best(d))
+        if (d / finalize.FINAL_NAME).is_file():
+            segments = segments + finalize.read_final(d)
+        for seg in segments:
+            if seg.speaker_id and seg.speaker_id.startswith(labels.PROFILE_PREFIX):
+                ids.add(seg.speaker_id[len(labels.PROFILE_PREFIX):])
+        for entry in labels.SessionLabels(d).load()["clusters"].values():
+            if entry.get("profile_id"):
+                ids.add(str(entry["profile_id"]))
+        if not ids:
+            return []
+        known = {p.id for p in self._store_call(lambda: self._store_factory().list())}
+        return sorted(ids & known)
 
     # -- voice profile updates after the meeting -------------------------------------
 
@@ -937,7 +1022,9 @@ class UiApp:
     def profile_updates_set(self, session_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """``{"apply": [ids] | "all", "skip": [ids] | "all"}``: add the pending samples of the
         ``apply`` people to their profiles and discard those of the ``skip`` people. Whatever
-        is not mentioned stays pending."""
+        is not mentioned stays pending. A guest (``guest`` in the listing) becomes a new person
+        (or extends the person of that name): the guest moves from the meeting's guest list to
+        its people and the speaker named after them is tied to the new profile."""
         d = self._session_dir(session_id)
         if session_id == self.recorder.active_session():
             raise ApiError(409, "the meeting is still being recorded")
@@ -955,20 +1042,66 @@ class UiApp:
             raise ApiError(400, "nothing to do: send apply or skip (a list of person ids or all)")
         if set(chosen["apply"]) & set(chosen["skip"]):
             raise ApiError(400, "a person cannot be both applied and skipped")
+        rows = {r["id"]: r for r in profile_updates.summary(d)}
+        for pid in chosen["apply"]:
+            if rows.get(pid, {}).get("reason"):
+                raise ApiError(400, f"{rows[pid]['name']}: {rows[pid]['reason']}")
+        created: dict[str, Any] = {}
         added = self._store_call(lambda: profile_updates.resolve(
-            d, self._store_factory(), apply=chosen["apply"], skip=chosen["skip"]))
+            d, self._store_factory(), apply=chosen["apply"], skip=chosen["skip"],
+            created=created))
+        for gid, profile in created.items():
+            self._guest_became_person(d, rows[gid]["name"], profile)
         if added:
             self.bus.publish("names", {"session": session_id})
         return {"applied": added,
                 "updates": self._store_call(
                     lambda: profile_updates.prune(d, self._store_factory()))}
 
-    def _note_participant(self, session_dir: Path, profile_id: str | None) -> None:
+    def _guest_became_person(self, session_dir: Path, name: str, profile: Any) -> None:
+        """A guest now has a voice profile: the person replaces the guest in the meeting's lists
+        and the speaker that was named after the guest is tied to the profile."""
+        from steno import ops
+
+        for cluster in ops.named_guest_clusters(session_dir, [name]).values():
+            labels.SessionLabels(session_dir).set_cluster_name(cluster, profile.name, profile.id)
+        participants.update(session_dir, add=profile.id, remove_guest=name)
+        labels.regenerate_markdown(session_dir)
+        self.bus.publish("participants", {"session": session_dir.name})
+
+    def _note_participant(self, session_dir: Path, profile_id: str | None,
+                          name: str | None = None) -> None:
         """A speaker was named as a person: join the meeting's list when it has one (an empty
-        list means everybody, so adding one person would wrongly narrow it)."""
-        if profile_id and participants.read(session_dir).restricts:
-            participants.update(session_dir, add=profile_id)
-            self.bus.publish("participants", {"session": session_dir.name})
+        list means everybody, so adding one person would wrongly narrow it). A guest of that
+        name is the person now: the guest entry and its pending voice go."""
+        if not profile_id or not participants.read(session_dir).restricts:
+            return
+        participants.update(session_dir, add=profile_id, remove_guest=name)
+        if name:
+            self._store_call(lambda: profile_updates.resolve(
+                session_dir, self._store_factory(), skip=[profile_updates.guest_id(name)]))
+        self.bus.publish("participants", {"session": session_dir.name})
+
+    def _offer_guest_voice(self, session_dir: Path, name: str, final_id: str | None = None) -> None:
+        """A speaker was named after one of the meeting's guests (label only): keep their voice
+        as a pending update so the user can choose to save it. Not while recording (the engine
+        does it when the recording ends) and never with ``[profiles] update = "off"``."""
+        from steno import ops
+
+        if (self.cfg.profiles.update == "off" or session_dir.name == self.recorder.active_session()
+                or not any(participants.same_name(g, name)
+                           for g in participants.read(session_dir).guests)):
+            return
+        min_s = self.cfg.profiles.auto_update_min_s
+        try:
+            if final_id is None:
+                ops.sync_guest_voices(session_dir, [name], min_s, refresh=True)
+            else:
+                item = ops.guest_voice_of_final(session_dir, final_id, name, min_s)
+                if item is not None:
+                    profile_updates.put_guest(session_dir, item)
+        except Exception:  # the voice is optional: the naming itself worked
+            log.exception("Could not keep the voice of the guest %s", name)
 
     def name_speaker(self, session_id: str, body: dict[str, Any]) -> dict[str, Any]:
         from steno import ops
@@ -990,7 +1123,7 @@ class UiApp:
                     lambda: ops.name_cluster(d, cluster, name, self._store_factory()))
                 note = (f"{name}: voice profile {'created' if res.created else 'extended'} "
                         f"from {res.used} segment(s)")
-                self._note_participant(d, res.profile.id)
+                self._note_participant(d, res.profile.id, res.profile.name)
             else:  # label only, this session, nothing biometric stored
                 session_labels = labels.SessionLabels(d)
                 root = session_labels.resolve_root(cluster)
@@ -1000,6 +1133,7 @@ class UiApp:
                 session_labels.set_cluster_name(root, name, None)
                 labels.regenerate_markdown(d)
                 note = f"{name}: named in this session only"
+                self._offer_guest_voice(d, name)
         except ops.OpsError as exc:
             raise ApiError(400, str(exc)) from exc
         self.bus.publish("names", {"session": session_id})
@@ -1017,7 +1151,10 @@ class UiApp:
                 d, final_id, name, self._store_factory() if save else None, save_profile=save))
         except ops.OpsError as exc:
             raise ApiError(400, str(exc)) from exc
-        self._note_participant(d, res.profile.id if res.profile is not None else None)
+        self._note_participant(d, res.profile.id if res.profile is not None else None,
+                               res.profile.name if res.profile is not None else None)
+        if res.profile is None:
+            self._offer_guest_voice(d, name, final_id)
         note = f"{name}: " + (
             f"voice profile {'created' if res.created else 'extended'} ({res.windows} windows)"
             if res.profile is not None else "named in this meeting")
@@ -1123,6 +1260,20 @@ class UiApp:
 
     def enroll_cancel(self) -> dict[str, Any]:
         return {"enroll": self.enroller.cancel()}
+
+
+def _language_info(session_dir: Path) -> dict[str, Any]:
+    """``start`` mode, ``current`` mode and the ``changes`` ({t, language}) of a meeting."""
+    import json
+
+    try:
+        meta = json.loads((session_dir / transcript.META_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        meta = {}
+    timeline = LanguageTimeline.from_meta(meta if isinstance(meta, dict) else {})
+    info = timeline.as_meta()
+    return {"start": info["language"], "current": timeline.current,
+            "changes": info["language_changes"]}
 
 
 def _read_text(path: Path) -> str | None:

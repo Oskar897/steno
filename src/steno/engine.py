@@ -55,6 +55,7 @@ from steno.asr import AsrResult, Transcriber
 from steno.audio import SOURCE_LOOPBACK, SOURCE_MIC, AudioChunk, AudioSource, StreamRecorder
 from steno.config import Config
 from steno.labels import SessionLabels
+from steno.language import DEFAULT_MODE, LanguageTimeline, check_mode, mode_of
 from steno.profiles import ProfileStore, SessionEmbeddings, SessionWindows
 from steno.refine import Refiner
 from steno.speakers import Embedder, SpeakerTracker, TurnLabel
@@ -74,7 +75,8 @@ log = logging.getLogger(__name__)
 
 SegmentCallback = Callable[[Segment], None]
 
-#: How long ``stop()`` waits for the refine worker to finish the last windows.
+#: How long ``stop()`` waits for the refine worker to finish the last windows when
+#: ``[refine] stop_budget_s`` is set; with the default (0, no budget) it waits as long as it takes.
 REFINE_TAIL_TIMEOUT_S = 180.0
 
 
@@ -169,6 +171,7 @@ class Engine:
         refine_transcriber: Transcriber | None = None,
         refine_fallback: Callable[[], Transcriber] | None = None,
         refine_diarizer=None,
+        timeline: LanguageTimeline | None = None,
     ):
         self.config = config
         self.transcriber = transcriber
@@ -190,11 +193,18 @@ class Engine:
         self._recorders: dict[str, StreamRecorder] = {}
         self._subscribers: list[SegmentCallback] = []
         self._rev_subscribers: list[SegmentCallback] = []
+        self._checked_subscribers: list[Callable[[list[int]], None]] = []
         self._sub_lock = threading.Lock()
         self._refine_tr = refine_transcriber if config.refine.enabled else None
         self._refine_fallback = refine_fallback
         self._refine_dz = refine_diarizer if config.refine.diarize else None
         self._refiner: Refiner | None = None
+        # Language of the meeting over time (see steno.language). The transcribers that route
+        # by language hold the same timeline; ``create_engine``-style factories pass it in.
+        self.timeline = timeline or LanguageTimeline(
+            mode_of(config.asr.language) or DEFAULT_MODE)
+        self._t0: float | None = None  # monotonic time of the session clock's zero
+        self._stop_began: float | None = None
 
         self._audio_q: queue.Queue[AudioChunk] = queue.Queue()
         self._asr_q: queue.PriorityQueue[_Job] = queue.PriorityQueue()
@@ -257,10 +267,91 @@ class Engine:
 
         return unsubscribe
 
+    def subscribe_refined(self, callback: Callable[[list[int]], None]) -> Callable[[], None]:
+        """Call ``callback(seqs)`` after every refine window with the line numbers it covered
+        (including lines whose text came out unchanged, which get no revision). Refine thread."""
+        with self._sub_lock:
+            self._checked_subscribers.append(callback)
+
+        def unsubscribe() -> None:
+            with self._sub_lock:
+                if callback in self._checked_subscribers:
+                    self._checked_subscribers.remove(callback)
+
+        return unsubscribe
+
     @property
     def refiner(self) -> Refiner | None:
         """The rolling refine worker (None when refinement is off); see ``Refiner.stats``."""
         return self._refiner
+
+    # -- meeting language ------------------------------------------------------------
+
+    @property
+    def can_switch_language(self) -> bool:
+        """Does the live transcriber route by language (``steno.language.LanguageRouter``)?
+        A transcriber for a single legacy language (``[asr] language = "de"``) does not."""
+        return bool(getattr(self.transcriber, "routes_language", False))
+
+    @property
+    def language(self) -> str:
+        """The mode in force now (``sv``, ``en`` or ``auto``)."""
+        return self.timeline.current
+
+    @property
+    def language_loading(self) -> bool:
+        """True while the live model of a newly chosen language is being loaded."""
+        return bool(getattr(self.transcriber, "loading", False))
+
+    def set_language(self, mode: str) -> bool:
+        """Change the meeting language from now on; False when it already is ``mode``.
+
+        Live utterances that start after this moment are decoded for ``mode``, refine and
+        finalize decode every time range with the mode that was active then (the changes are
+        in ``session.json``). The models the new mode needs are loaded in the background; live
+        text for it appears once the first one is ready (``language_loading``).
+        """
+        mode = check_mode(mode)
+        if self._writer is None:
+            raise RuntimeError("engine not started")
+        if not self.can_switch_language:
+            raise ValueError("the speech model of this meeting cannot switch language")
+        now = 0.0 if self._t0 is None else time.monotonic() - self._t0
+        if not self.timeline.add(now, mode):
+            return False
+        self._writer.set_meta("language_changes", self.timeline.as_meta()["language_changes"])
+        try:
+            self._writer.write_meta()
+        except OSError:
+            log.warning("Could not save the language change to session.json", exc_info=True)
+        threading.Thread(target=self._prepare_language, args=(mode,), name="lang-load",
+                         daemon=True).start()
+        return True
+
+    def _prepare_language(self, mode: str) -> None:
+        """Load the models of ``mode``: live first (it blocks the text), then refine."""
+        for tr in (self.transcriber, self._refine_tr):
+            prepare = getattr(tr, "prepare", None)
+            if prepare is None:
+                continue
+            try:
+                prepare(mode)
+            except Exception:
+                log.exception("Could not load the speech model for language %s", mode)
+
+    def finishing(self) -> dict | None:
+        """Progress of ``stop()`` while it works, else None: ``stage`` (``transcribing`` the
+        utterances still queued, then ``refining`` the rest with the refine model),
+        ``pending`` (queued utterances), ``refine_total_s`` / ``refine_left_s`` (seconds of
+        speech) and ``eta_s`` (estimated seconds left, None until known)."""
+        if self._stop_began is None:
+            return None
+        out: dict = {"stage": "transcribing", "pending": self.backlog, "refine_total_s": 0.0,
+                     "refine_left_s": 0.0, "eta_s": None}
+        refiner = self._refiner
+        if refiner is not None and refiner.flushing:
+            out.update(stage="refining", **refiner.stop_progress())
+        return out
 
     def start(self) -> Path:
         """Load the model, create the session and start capturing. Returns the session dir."""
@@ -287,7 +378,8 @@ class Engine:
             model=self.transcriber.name,
             sources=[s.name for s in self.sources],
             extra={
-                "language": self.config.asr.language,
+                **(self.timeline.as_meta() if self.can_switch_language
+                   else {"language": self.config.asr.language}),
                 "speakers": self._embedder.name if self._embedder is not None else None,
             },
         )
@@ -314,7 +406,7 @@ class Engine:
         self._asr = threading.Thread(target=self._asr_loop, name="asr", daemon=True)
         self._pipeline.start()
         self._asr.start()
-        t0 = time.monotonic()
+        t0 = self._t0 = time.monotonic()
         try:
             for src in self.sources:
                 src.start(self._audio_q, t0)
@@ -346,6 +438,7 @@ class Engine:
             self._writer.close()
             return
         self._stopped = True
+        self._stop_began = time.monotonic()
         for src in self._started:
             try:
                 src.stop()
@@ -362,7 +455,8 @@ class Engine:
             if self._abort.is_set():
                 self._refiner.abort()
             else:
-                self._refiner.finish(timeout=REFINE_TAIL_TIMEOUT_S)
+                budget = self.config.refine.stop_budget_s
+                self._refiner.finish(timeout=REFINE_TAIL_TIMEOUT_S if budget > 0 else None)
             st = self._refiner.stats
             dz = self._refiner.diarizer
             if dz is not None and not self._abort.is_set():
@@ -392,7 +486,7 @@ class Engine:
             fallback_factory=self._refine_fallback,
             live_busy=lambda: self._asr_q.qsize() > 0,
             max_compression=self.config.post.asr_max_compression,
-            diarizer=dz,
+            diarizer=dz, on_checked=self._emit_checked,
         )
         try:
             refiner.load()
@@ -403,6 +497,15 @@ class Engine:
             return
         self._refiner = refiner
         refiner.start()
+
+    def _emit_checked(self, seqs: list[int]) -> None:
+        with self._sub_lock:
+            subscribers = list(self._checked_subscribers)
+        for cb in subscribers:
+            try:
+                cb(seqs)
+            except Exception:
+                log.exception("Refined-lines subscriber raised")
 
     def _emit_revisions(self, items: list[tuple[int, str, dict]], model: str) -> None:
         assert self._writer is not None
@@ -544,15 +647,17 @@ class Engine:
 
     def _transcribe(self, job: _Job) -> AsrResult:
         """Text, language and (for backends that offer them) word timestamps and confidence."""
+        # a transcriber that routes by language wants to know when the utterance was spoken
+        at = {"at": job.t_start} if self.can_switch_language else {}
         if job.stream not in self._forced:
             detailed = getattr(self.transcriber, "transcribe_detailed", None)
             if detailed is not None:
-                return detailed(job.audio)
+                return detailed(job.audio, **at)
             fn = getattr(self.transcriber, "transcribe_words", None)
             if fn is not None:
-                text, lang, words = fn(job.audio)
+                text, lang, words = fn(job.audio, **at)
                 return AsrResult(text, lang, list(words or []))
-        text, lang = self.transcriber.transcribe(job.audio)  # type: ignore[arg-type]
+        text, lang = self.transcriber.transcribe(job.audio, **at)  # type: ignore[arg-type]
         return AsrResult(text, lang, [])
 
     def _identify(self, job: _Job) -> list[TurnLabel] | None:

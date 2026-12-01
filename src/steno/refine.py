@@ -342,24 +342,34 @@ class RefineModels:
     diarizer: object | None = None
 
 
-def create_refine_models(cfg: Config) -> RefineModels:
+def create_refine_models(cfg: Config, timeline=None) -> RefineModels:
     """Models for ``[refine]``: the long-form transcriber (and lazy fallback) and the
-    incremental diarizer. Nothing is loaded here; the engine loads them before capture."""
+    incremental diarizer. Nothing is loaded here; the engine loads them before capture.
+
+    With a language mode in ``[asr] language`` (or a ``timeline``) the transcribers are
+    ``LanguageRouter``s: ``[refine] model`` for Swedish and ``[refine] english_model`` for
+    English (fallback: ``fallback_model`` / ``[asr] english_model``)."""
     from dataclasses import replace
 
     from steno.asr import create_transcriber
+    from steno.language import LanguageTimeline, create_router, mode_of
 
     r = cfg.refine
     out = RefineModels()
+    if timeline is None and mode_of(cfg.asr.language):
+        timeline = LanguageTimeline(cfg.asr.language)
 
-    def make(model: str):
+    def make(model: str, english: str):
+        if timeline is not None:
+            return create_router(cfg.asr, timeline, sv_model=model, en_model=english,
+                                 threads=r.threads, beam_size=r.beam_size)
         return create_transcriber(
             replace(cfg.asr, model=model, cpu_threads=r.threads, beam_size=r.beam_size))
 
     if r.enabled:
-        out.transcriber = make(r.model)
+        out.transcriber = make(r.model, r.english_model)
         if r.fallback_model and r.fallback_model != r.model:
-            out.fallback = lambda: make(r.fallback_model)
+            out.fallback = lambda: make(r.fallback_model, cfg.asr.english_model)
     if r.diarize and cfg.speakers.enabled:
         from steno.finalize import diarize_params
         from steno.livediar import LiveDiarizer
@@ -404,6 +414,7 @@ class Refiner:
         live_busy: Callable[[], bool] | None = None,
         max_compression: float = 2.4,
         diarizer=None,
+        on_checked: Callable[[list[int]], None] | None = None,
     ):
         """``transcriber`` None: no text refinement, only the incremental ``diarizer``."""
         self.cfg = cfg
@@ -413,6 +424,8 @@ class Refiner:
         self._fallback = None
         self._using_fallback = False
         self._emit = emit
+        self._on_checked = on_checked  # seqs of every line a window went through (changed or not)
+        self._skipped: list[LiveLine] = []  # lines skipped when far behind (re-queued at stop)
         self._live_busy = live_busy or (lambda: False)
         self._max_compression = max_compression
         self._rings: dict[str, AudioRing] = {}
@@ -425,7 +438,10 @@ class Refiner:
         self._rate: float | None = None  # measured decode seconds per speech second (model)
         self._tail_fallback = False  # at stop: the rest goes to the fallback (stop_budget_s)
         self._current: tuple[_Job, float, bool] | None = None  # (job, started, primary model)
+        self._active: _Job | None = None  # the job taken from pending until its run has ended
         self._yielded = 0.0  # seconds the current window waited for the live model
+        self._cur_frac = 0.0  # share of the current window decoded so far
+        self._stop_total_s = 0.0  # speech seconds that were left to refine when stop began
         self.stats = RefineStats()
         self.name = getattr(transcriber, "name", "refine") if transcriber else ""
 
@@ -482,6 +498,14 @@ class Refiner:
         """Refine what is still pending, then stop the worker. False if ``timeout`` ran out."""
         with self._lock:
             self._flushing = True
+            if self.cfg.stop_budget_s <= 0 and self._skipped:
+                # no budget: speech skipped while far behind is refined now, nothing stays a draft
+                for ln in self._skipped:
+                    self._pending.setdefault(ln.source, []).append(ln)
+                for lines in self._pending.values():
+                    lines.sort(key=lambda x: x.t_start)
+                self._skipped = []
+            self._stop_total_s = self._left_speech_s()
             self._plan_tail()
         self._wake.set()
         if self._thread is not None:
@@ -517,6 +541,30 @@ class Refiner:
         with self._lock:
             self._pending.setdefault(line.source, []).append(line)
         self._wake.set()
+
+    @property
+    def flushing(self) -> bool:
+        """True once ``finish`` was called: the rest is being refined for the stop."""
+        return self._flushing
+
+    def _left_speech_s(self) -> float:
+        """Seconds of speech not yet refined: pending lines plus the unfinished part of the
+        window being decoded (caller holds the lock or does not care about a stale value)."""
+        left = sum(speech_seconds(v) for v in self._pending.values())
+        if self._active is not None:
+            left += speech_seconds(self._active.lines) * (1.0 - self._cur_frac)
+        return left
+
+    def stop_progress(self) -> dict:
+        """Progress of the stop pass: ``refine_total_s`` (speech to refine when it began),
+        ``refine_left_s`` and ``eta_s`` (from the measured speed of the model in use)."""
+        with self._lock:
+            left = min(self._left_speech_s(), self._stop_total_s)
+            rate = self._rate
+            if rate is None:
+                rate = default_rate(getattr(self._tr, "name", None))
+        return {"refine_total_s": round(self._stop_total_s, 1), "refine_left_s": round(left, 1),
+                "eta_s": round(left * rate, 1)}
 
     @property
     def backlog_s(self) -> float:
@@ -568,6 +616,11 @@ class Refiner:
     def _degrade(self) -> None:
         """Fall back to the cheaper model, or skip the oldest speech (caller holds the lock)."""
         cfg = self.cfg
+        if self._flushing and cfg.stop_budget_s <= 0:
+            # Stop without a budget: whatever is left goes to the main model, however long it
+            # takes, and nothing is skipped (a fallback model or the live draft would be worse).
+            self._using_fallback = False
+            return
         windows = sum(speech_seconds(v) for v in self._pending.values()) / cfg.window_speech_s
         behind = windows > cfg.max_backlog_windows
         if behind and self._fallback_factory and not self._using_fallback:
@@ -594,7 +647,9 @@ class Refiner:
                              key=lambda v: v[0].t_start, default=None)
                 if oldest is None:
                     break
-                dropped += oldest.pop(0).duration
+                gone = oldest.pop(0)
+                self._skipped.append(gone)
+                dropped += gone.duration
             self.stats.skipped_s += dropped
             log.warning("Refine is %.1f windows behind: skipped %.0f s of speech (drafts kept)",
                         windows, dropped)
@@ -613,6 +668,8 @@ class Refiner:
                 if n:
                     job = _Job(lines[0].source, lines[:n])
                     del lines[:n]
+                    self._cur_frac = 0.0
+                    self._active = job
                     return job
         return None
 
@@ -638,6 +695,7 @@ class Refiner:
                     log.exception("Refining a window failed; the drafts stay")
                 finally:
                     self._current = None
+                    self._active = None
             # speakers get their turn between text windows (a window is short, its model fast)
             while not self._live_busy() and self._diarize_step() and job is None:
                 pass
@@ -668,9 +726,14 @@ class Refiner:
         self._yielded += waited
         if self._abort.is_set():
             raise _Aborted
+        if total > 0:
+            self._cur_frac = min(max(done / total, 0.0), 1.0)
         current = self._current
         if self._tail_fallback and current is not None and current[2]:
             raise _Requeue
+        no_budget = self._flushing and self.cfg.stop_budget_s <= 0
+        if no_budget and current is not None and not current[2]:
+            raise _Requeue  # stop without a budget: a window the fallback had begun is redone
 
     def _run(self, job: _Job) -> None:
         ring = self._rings.get(job.source)
@@ -688,11 +751,14 @@ class Refiner:
         primary = not self._using_fallback
         tr = self._tr if primary else self._fallback
         started = time.perf_counter()
+        self._cur_frac = 0.0
         self._current = (job, started, primary)
         self._yielded = 0.0
+        # a transcriber that routes by language needs the session time the audio starts at
+        at = {"start_s": a0} if getattr(tr, "routes_language", False) else {}
         segments, lang = tr.transcribe_longform(  # type: ignore[attr-defined]
             audio, batch_size=self.cfg.batch_size, beam_size=self.cfg.beam_size,
-            progress=self._tick, detect_english=self.cfg.detect_english,
+            progress=self._tick, detect_english=self.cfg.detect_english, **at,
         )
         compute = time.perf_counter() - started
         speech = speech_seconds(lines)
@@ -735,6 +801,11 @@ class Refiner:
             }))
         if items:
             self._emit(items, str(getattr(tr, "name", self.name)))
+        if self._on_checked is not None:
+            try:
+                self._on_checked([ln.seq for ln in lines])
+            except Exception:
+                log.exception("Refined-lines callback raised")
         st.windows += 1
         st.revisions += len(items)
         st.speech_s += speech_seconds(lines)

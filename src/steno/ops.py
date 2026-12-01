@@ -15,16 +15,19 @@ from pathlib import Path
 import numpy as np
 
 from steno import labels as lab
-from steno import transcript
+from steno import profile_updates, transcript
 from steno.cluster import cluster_embeddings
 from steno.config import SpeakersConfig
+from steno.profile_updates import Pending, guest_id
 from steno.profiles import (
+    MAX_EMBEDDINGS,
     Profile,
     ProfileStore,
     SessionEmbeddings,
     SessionWindows,
     WindowSet,
     now_iso,
+    prune_redundant,
 )
 from steno.speakers import Embedder, ProfileMatcher, l2_normalize
 from steno.vad import SileroVad, SpeechProbModel, SpeechSegmenter, VadParams
@@ -238,22 +241,13 @@ def name_final_speaker(
     if save_profile:
         if store is None:
             raise OpsError("no profile store")
-        win = SessionWindows.load(session_dir)
-        vectors = []
-        if win is not None:
-            for i in range(len(win)):
-                for t in turns:
-                    if (win.stream[i] == t.source and win.t0[i] >= t.t_start - 0.1
-                            and win.t1[i] <= t.t_end + 0.1):
-                        vectors.append(win.emb[i])
-                        break
+        vectors = _turn_windows(session_dir, turns)
         if len(vectors) < FINAL_NAME_MIN_WINDOWS:
             raise OpsError(
                 f"too little clear speech from {final_id} to learn the voice "
                 f"({len(vectors)} window(s)); name it without remembering the voice, or add "
                 "the person with a voice sample in People")
-        emb = np.vstack(vectors)
-        emb = emb[drop_outliers(emb)]
+        emb = vectors[drop_outliers(vectors)]
         existing = store.find_by_name(name)
         if existing is None:
             profile, created = store.create(name, emb, session_dir.name), True
@@ -268,6 +262,116 @@ def name_final_speaker(
     elif profile is None:
         raise OpsError(f"no live lines overlap {final_id}; nothing to attach the name to")
     return FinalNameResult(final_id, cluster, profile, created, used)
+
+
+def _turn_windows(session_dir: Path, turns: list) -> np.ndarray:
+    """Live window embeddings that lie inside ``turns`` (final segments of one speaker)."""
+    win = SessionWindows.load(session_dir)
+    vectors = []
+    if win is not None:
+        for i in range(len(win)):
+            for t in turns:
+                if (win.stream[i] == t.source and win.t0[i] >= t.t_start - 0.1
+                        and win.t1[i] <= t.t_end + 0.1):
+                    vectors.append(win.emb[i])
+                    break
+    return np.vstack(vectors) if vectors else np.zeros((0, 0), dtype=np.float32)
+
+
+# --------------------------------------------------------------------------- guests
+
+#: A guest's voice is only offered as a new profile with at least this much speech (the same
+#: bar ``[profiles] auto_update_min_s`` sets for learning from a recognised person).
+GUEST_MIN_SPEECH_S = 15.0
+GUEST_KEEP_WINDOWS = 150  # windows kept before the redundancy pruning (keeps it fast)
+
+
+def guest_candidate(
+    name: str, vectors: np.ndarray, seconds: float, min_s: float = GUEST_MIN_SPEECH_S
+) -> Pending | None:
+    """The pending voice of a guest from the window embeddings of the speaker that was named
+    after them: outliers dropped, at most ``MAX_EMBEDDINGS`` diverse windows kept. None when
+    there is nothing at all; with too little speech the item carries a ``reason`` and cannot be
+    applied (the notice shows it disabled)."""
+    if len(vectors) == 0:
+        return None
+    emb = vectors[drop_outliers(vectors)]
+    if len(emb) > GUEST_KEEP_WINDOWS:  # evenly spread, then the usual redundancy pruning
+        emb = emb[np.linspace(0, len(emb) - 1, GUEST_KEEP_WINDOWS).astype(int)]
+    emb, _ = prune_redundant(emb, [""] * len(emb), MAX_EMBEDDINGS)
+    reason = ""
+    if seconds < min_s:
+        reason = f"only {seconds:.0f} s of speech, {min_s:.0f} s are needed"
+    elif len(emb) < FINAL_NAME_MIN_WINDOWS:
+        reason = "too few clear voice windows"
+    return Pending(guest_id(name), name, seconds, emb, guest=True, reason=reason)
+
+
+def cluster_voice(session_dir: Path, cluster: str) -> tuple[np.ndarray, float]:
+    """Window embeddings and speech seconds of a live cluster (the lines that resolve to it); the
+    per-line embeddings (segments of at least ``NAME_MIN_SEGMENT_S``) for sessions without
+    windows. ``(empty, 0)`` when there is nothing."""
+    session_dir = Path(session_dir)
+    segments = transcript.read_segments(session_dir)
+    ids = lab.effective_speaker_ids(session_dir, segments)
+    members = [s for s in segments if ids.get(s.seq) == cluster]
+    seconds = float(sum(max(0.0, s.t_end - s.t_start) for s in members))
+    windows = SessionWindows.load(session_dir)
+    if windows is not None and len(windows) and members:
+        owners = _window_owners(members, windows)
+        picked = sorted({i for idx in owners.values() for i in idx})
+        return (windows.emb[picked] if picked else np.zeros((0, 0), dtype=np.float32)), seconds
+    emb = SessionEmbeddings.load(session_dir)
+    rows = [emb[s.seq] for s in members
+            if s.seq in emb and s.t_end - s.t_start >= NAME_MIN_SEGMENT_S]
+    return (np.vstack(rows) if rows else np.zeros((0, 0), dtype=np.float32)), seconds
+
+
+def named_guest_clusters(session_dir: Path, guests: list[str]) -> dict[str, str]:
+    """``{guest name: live cluster id}`` for the guests that a live cluster has been named after
+    (label layer only: a cluster tied to a voice profile is a person, not a guest)."""
+    data = lab.SessionLabels(Path(session_dir)).load()
+    out: dict[str, str] = {}
+    for cid, entry in data["clusters"].items():
+        name = str(entry.get("name") or "")
+        if not name or entry.get("profile_id"):
+            continue
+        for g in guests:
+            if g.strip().casefold() == name.strip().casefold():
+                out.setdefault(g, cid)
+    return out
+
+
+def sync_guest_voices(
+    session_dir: Path, guests: list[str], min_s: float = GUEST_MIN_SPEECH_S, *,
+    refresh: bool = False,
+) -> list[str]:
+    """Store the pending voice (``profile_updates``, encrypted) of every guest that a live
+    cluster is named after and that has no pending entry yet (``refresh``: replace an existing
+    entry, e.g. after the guest was assigned to another speaker). Returns the names stored."""
+    already = {r["id"] for r in profile_updates.summary(session_dir)}
+    stored = []
+    for guest, cluster in named_guest_clusters(session_dir, guests).items():
+        if guest_id(guest) in already and not refresh:
+            continue
+        vectors, seconds = cluster_voice(session_dir, cluster)
+        item = guest_candidate(guest, vectors, seconds, min_s)
+        if item is not None:
+            profile_updates.put_guest(session_dir, item)
+            stored.append(guest)
+    return stored
+
+
+def guest_voice_of_final(
+    session_dir: Path, final_id: str, name: str, min_s: float = GUEST_MIN_SPEECH_S
+) -> Pending | None:
+    """The pending voice of a guest from a speaker of the *final* transcript (the windows inside
+    that speaker's turns, as ``name_final_speaker`` collects them)."""
+    from steno import finalize as fz
+
+    turns = [s for s in fz.read_final(Path(session_dir)) if s.speaker_id == final_id]
+    seconds = float(sum(max(0.0, t.t_end - t.t_start) for t in turns))
+    return guest_candidate(name, _turn_windows(Path(session_dir), turns), seconds, min_s)
 
 
 # --------------------------------------------------------------------------- refine

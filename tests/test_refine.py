@@ -532,7 +532,7 @@ def test_refine_config_defaults_and_validation():
     assert cfg.refine.enabled and cfg.refine.model == "KBLab/kb-whisper-medium"
     assert cfg.refine.window_speech_s == 25.0
     assert cfg.refine.fallback_model == "KBLab/kb-whisper-small"
-    assert cfg.refine.stop_budget_s == 25.0 and cfg.refine.detect_english
+    assert cfg.refine.stop_budget_s == 0.0 and cfg.refine.detect_english
     with pytest.raises(ConfigError):
         config_from_dict({"refine": {"window_speech_s": 0}})
     with pytest.raises(ConfigError):
@@ -621,3 +621,133 @@ def test_default_rate_knows_the_usual_models():
     assert default_rate("deepdml/faster-whisper-large-v3-turbo-ct2") == 1.1
     assert default_rate("something/else") == DEFAULT_RATE
     assert default_rate(None) == DEFAULT_RATE
+
+
+# --------------------------------------------------------------------------- stop without a budget
+
+
+def far_behind_refiner(**cfg_kw):
+    slow, fast = FakeLongform(), FakeLongform()
+    fast.name = "fake-fallback"
+    out = Collector()
+    cfg = cfg_refine(window_speech_s=2.0, max_backlog_windows=2, skip_after_windows=4, **cfg_kw)
+    r = Refiner(cfg, slow, out, fallback_factory=lambda: fast)
+    r.load()
+    audio = np.concatenate([timeline(*[(i * 3.0 + 0.5, i * 3.0 + 2.0, 0.3) for i in range(12)]),
+                            silence(1.0)])
+    feed(r, audio)
+    for i in range(12):  # 18 s of speech = 9 windows of 2 s
+        r.note_line(seg(i + 1, i * 3.0 + 0.5, i * 3.0 + 2.0))
+    return r, slow, fast, out
+
+
+def test_stop_without_a_budget_never_uses_the_fallback_and_never_skips():
+    assert RefineConfig().stop_budget_s == 0.0  # the default
+    r, slow, fast, out = far_behind_refiner()
+    r._degrade()  # during the meeting: far behind, so skip and fall back (unchanged behaviour)
+    assert r._using_fallback and r.stats.skipped_s > 0
+    skipped = r.stats.skipped_s
+    r._flushing = True
+    with r._lock:  # what finish() does
+        for ln in r._skipped:
+            r._pending.setdefault(ln.source, []).append(ln)
+        for lines in r._pending.values():
+            lines.sort(key=lambda x: x.t_start)
+        r._skipped = []
+    done = []
+    while (job := r._next_job()) is not None:
+        assert not r._using_fallback  # the main model, however far behind
+        r._run(job)
+        done.extend(ln.seq for ln in job.lines)
+    assert sorted(done) == list(range(1, 13))  # the skipped speech is refined too
+    assert slow.calls and not fast.calls and r.stats.skipped_s == skipped
+    assert r.stats.fallback_windows == 0 and set(out.models) == {"fake-longform"}
+
+
+def test_finish_requeues_skipped_speech_when_there_is_no_budget():
+    r, slow, fast, out = far_behind_refiner()
+    r._degrade()
+    assert r._skipped and r._using_fallback and r.backlog_s < 18.0
+    assert r.finish(timeout=1)  # no worker yet: only the stop preparation (skipped lines back)
+    r.start()
+    r._thread.join(30)
+    assert not r._thread.is_alive()
+    assert {i[0] for i in out.items} == set(range(1, 13)) and not fast.calls
+
+
+def test_a_stop_budget_still_skips_nothing_back_in_and_uses_the_fallback():
+    r, slow, fast, out = far_behind_refiner(stop_budget_s=5.0)
+    r._degrade()
+    skipped = list(r._skipped)
+    r._rate = 2.0
+    r.start()
+    assert r.finish(timeout=30)
+    assert fast.calls  # the tail went to the fallback, as before
+    assert not ({ln.seq for ln in skipped} & {i[0] for i in out.items})  # budget: skipped stay
+
+
+def test_stop_progress_counts_down_the_speech_left_to_refine():
+    tr, out = FakeLongform(), Collector()
+    r = Refiner(cfg_refine(window_speech_s=100.0), tr, out)
+    r.load()
+    audio = np.concatenate([burst_audio(), silence(1.0)])
+    feed(r, audio)
+    r.note_line(seg(1, 1.0, 2.5))
+    r.note_line(seg(2, 8.0, 9.5))
+    assert not r.flushing
+    r._flushing = True
+    r._stop_total_s = r._left_speech_s()
+    p = r.stop_progress()
+    assert p["refine_total_s"] == pytest.approx(3.0) and p["refine_left_s"] == pytest.approx(3.0)
+    assert p["eta_s"] > 0
+    r._next_job()  # both lines are one window now: taken, not yet decoded
+    assert r.stop_progress()["refine_left_s"] == pytest.approx(3.0)
+    r._cur_frac = 0.5  # halfway through the window
+    assert r.stop_progress()["refine_left_s"] == pytest.approx(1.5)
+    r._active = None
+    assert r.stop_progress()["refine_left_s"] == pytest.approx(0.0)
+
+
+def test_engine_waits_without_a_time_limit_when_there_is_no_stop_budget(tmp_path, monkeypatch):
+    seen = []
+    orig = Refiner.finish
+
+    def spy(self, timeout=None):
+        seen.append(timeout)
+        return orig(self, timeout)
+
+    monkeypatch.setattr(Refiner, "finish", spy)
+    audio = np.concatenate([timeline((1, 2.5, 0.3)), silence(1.5)])
+    for budget in (0.0, 30.0):
+        cfg = replace(Config(), refine=replace(cfg_refine(), stop_budget_s=budget, diarize=False))
+        engine, _, _ = engine_session(tmp_path / str(int(budget)), FakeLongform(), audio, cfg)
+        assert engine.finishing() is None
+        engine.stop()
+    assert seen[0] is None and seen[1] == 180.0
+
+
+def test_engine_reports_progress_while_stopping(tmp_path):
+    gate = threading.Event()
+
+    class Slow(FakeLongform):
+        def transcribe_longform(self, audio, **kw):
+            gate.wait(10)
+            return super().transcribe_longform(audio, **kw)
+
+    audio = np.concatenate([timeline((1, 2.5, 0.3), (4, 5.5, 0.3)), silence(1.5)])
+    cfg = replace(Config(), refine=replace(cfg_refine(window_speech_s=100.0), diarize=False))
+    engine, _, _ = engine_session(tmp_path, Slow(), audio, cfg)
+    stopper = threading.Thread(target=engine.stop)
+    stopper.start()
+    deadline = time.monotonic() + 10
+    info = None
+    while time.monotonic() < deadline:
+        info = engine.finishing()
+        if info and info["stage"] == "refining":
+            break
+        time.sleep(0.02)
+    assert info and info["stage"] == "refining" and info["refine_total_s"] >= 3.0
+    assert 0 < info["refine_left_s"] <= info["refine_total_s"]  # the blocked window counts
+    gate.set()
+    stopper.join(20)
+    assert not stopper.is_alive()

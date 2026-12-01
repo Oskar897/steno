@@ -58,7 +58,13 @@ class AsrConfig:
     backend: str = "faster-whisper"
     model: str = "KBLab/kb-whisper-small"
     compute_type: str = "int8"
-    language: str = "sv"  # "sv", "en" or "auto"
+    # Default language of a meeting (the dock chooses per meeting, see steno.language):
+    # "sv" = `model` (Swedish KB-whisper), "en" = `english_model`, "auto" = both, by detection.
+    # Any other two-letter code runs `model` alone with that language (no switching).
+    language: str = "sv"
+    # Multilingual Whisper (CTranslate2) for English meetings and for English stretches of an
+    # "auto" meeting. ~0.5 GB download on first use.
+    english_model: str = "Systran/faster-whisper-small"
     cpu_threads: int = 6
     beam_size: int = 1
     # Whisper initial_prompt (context the decoder continues from); "" = none. Used by live
@@ -167,10 +173,14 @@ class RefineConfig:
     # Cheaper model used instead while the worker is far behind (switching back when it has
     # caught up) and for the tail at stop when `model` would exceed stop_budget_s ("" = none).
     fallback_model: str = "KBLab/kb-whisper-small"
+    # Multilingual Whisper for English meetings (and the English stretches of "auto" ones):
+    # decodes the English parts of the refine pass. ~1.5 GB download on first use. The
+    # fallback for English is [asr] english_model.
+    english_model: str = "Systran/faster-whisper-medium"
     # At stop: refine the remaining speech with `model` only if that is expected to take at
-    # most this many seconds (from the measured speed), else with fallback_model. 0 = always
-    # `model`.
-    stop_budget_s: float = 25.0
+    # most this many seconds (from the measured speed), else with fallback_model. 0 = no
+    # budget: always `model`, however long it takes (nothing falls back to the live draft).
+    stop_budget_s: float = 0.0
     # [asr] language "sv": 30 s chunks that are English are transcribed as English instead
     # of being translated into Swedish (free: uses the encoder output the decoder needs).
     detect_english: bool = True
@@ -206,6 +216,7 @@ class PostConfig:
     # model is affordable; per-line decoding ("selective") pads every clip to 30 s, so pick a
     # smaller model for it (e.g. KBLab/kb-whisper-medium).
     asr_model: str = "KBLab/kb-whisper-medium"
+    english_model: str = "Systran/faster-whisper-medium"  # the same for English time ranges
     asr_beam_size: int = 5  # selective mode
     longform_beam_size: int = 1
     longform_batch_size: int = 4  # 30 s windows decoded together

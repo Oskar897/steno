@@ -12,22 +12,29 @@ Two files in the session directory::
 
 The summary is only what the notice shows: profile id, name, number of samples, seconds of
 speech recognised. Everything else (the embeddings are voiceprints) stays in the ``.bin``.
+
+A *guest* (a person named in ``participants.json`` without a voice profile, see
+``steno.participants``) can also be pending: ``guest`` is true, the id is ``g`` + 8 hex digits
+of the name (``guest_id``), and applying it creates a new profile of that name (or extends the
+profile that has the name by now). A guest's candidates carry a ``reason`` when there is too
+little speech to learn from: the notice shows them disabled and they can only be skipped.
 Reads never raise for a missing or damaged file; a damaged ``.bin`` is the same as nothing
 pending. Deleting the session deletes both files with it.
 """
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from steno.profiles import ProfileStore, _normalise_rows
+from steno.profiles import Profile, ProfileStore, _normalise_rows
 from steno.secure import SecureStorageError, read_protected, write_protected
 from steno.transcript import atomic_write_text
 
@@ -44,10 +51,17 @@ class Pending:
     name: str
     seconds: float  # speech the session recognised as this person
     embeddings: np.ndarray  # (n, dim) float32, L2-normalised rows
+    guest: bool = False  # a new person (no profile yet); ``profile_id`` is then ``guest_id(name)``
+    reason: str = ""  # guests only: why it cannot be applied (too little speech)
 
     @property
     def samples(self) -> int:
         return len(self.embeddings)
+
+
+def guest_id(name: str) -> str:
+    """Stable id of a guest in the notice: ``g`` + 8 hex digits of the case-folded name."""
+    return "g" + hashlib.sha1(name.strip().casefold().encode("utf-8")).hexdigest()[:8]
 
 
 def _data_path(session_dir: Path) -> Path:
@@ -71,14 +85,16 @@ def _write(session_dir: Path, items: list[Pending]) -> None:
         _remove(session_dir)
         return
     arrays = {f"emb_{i.profile_id}": _normalise_rows(i.embeddings) for i in items}
-    meta = {"v": 1, "profiles": {i.profile_id: {"name": i.name, "seconds": round(i.seconds, 1)}
-                                 for i in items}}
+    meta = {"v": 1, "profiles": {
+        i.profile_id: {"name": i.name, "seconds": round(i.seconds, 1), "guest": i.guest,
+                       "reason": i.reason} for i in items}}
     buf = io.BytesIO()
     np.savez(buf, meta=np.array(json.dumps(meta)), **arrays)
     write_protected(_data_path(session_dir), buf.getvalue())
     summary = {"v": 1, "profiles": [
         {"id": i.profile_id, "name": i.name, "samples": i.samples,
-         "seconds": round(i.seconds, 1)} for i in items]}
+         "seconds": round(i.seconds, 1), **({"guest": True, "reason": i.reason} if i.guest else {})}
+        for i in items]}
     atomic_write_text(_summary_path(session_dir), json.dumps(summary, indent=2) + "\n")
 
 
@@ -88,6 +104,22 @@ def _remove(session_dir: Path) -> None:
             path.unlink()
         except FileNotFoundError:
             pass
+
+
+def write_people(session_dir: Path, items: list[Pending]) -> None:
+    """Like ``write`` for the enrolled people, but the pending guests stay as they are."""
+    items = [i for i in items if i.samples and not i.guest]
+    with _lock:
+        _write(session_dir, items + [g for g in load(session_dir) if g.guest])
+
+
+def put_guest(session_dir: Path, item: Pending) -> None:
+    """Add (or replace) the pending voice of one guest; the other pending entries stay."""
+    if not item.guest or not item.samples:
+        raise ValueError("put_guest needs a guest with samples")
+    with _lock:
+        rest = [i for i in load(session_dir) if i.profile_id != item.profile_id]
+        _write(session_dir, rest + [item])
 
 
 def clear(session_dir: Path) -> None:
@@ -109,15 +141,17 @@ def load(session_dir: Path) -> list[Pending]:
                 emb = np.asarray(npz[f"emb_{pid}"], dtype=np.float32)
                 if len(emb):
                     out.append(Pending(str(pid), str(info.get("name", "")),
-                                       float(info.get("seconds", 0.0)), emb))
+                                       float(info.get("seconds", 0.0)), emb,
+                                       bool(info.get("guest", False)),
+                                       str(info.get("reason", ""))))
             return out
     except (SecureStorageError, OSError, KeyError, ValueError):
         return []
 
 
 def summary(session_dir: Path) -> list[dict[str, Any]]:
-    """The plain summary: ``[{id, name, samples, seconds}]`` ([] when nothing is pending).
-    Never touches the encrypted file."""
+    """The plain summary: ``[{id, name, samples, seconds, guest, reason}]`` ([] when nothing is
+    pending). Never touches the encrypted file."""
     try:
         data = json.loads(_summary_path(session_dir).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -126,26 +160,36 @@ def summary(session_dir: Path) -> list[dict[str, Any]]:
     out = []
     for r in rows if isinstance(rows, list) else []:
         if isinstance(r, dict) and isinstance(r.get("id"), str):
-            out.append({"id": r["id"], "name": str(r.get("name", "")),
-                        "samples": int(r.get("samples", 0)),
-                        "seconds": float(r.get("seconds", 0.0))})
+            row = {"id": r["id"], "name": str(r.get("name", "")),
+                   "samples": int(r.get("samples", 0)),
+                   "seconds": float(r.get("seconds", 0.0))}
+            if r.get("guest"):  # people (the usual row) carry no extra keys
+                row.update(guest=True, reason=str(r.get("reason", "")))
+            out.append(row)
     return out
 
 
 def prune(session_dir: Path, store: ProfileStore) -> list[dict[str, Any]]:
     """``summary`` after dropping people who no longer exist; current names are used (a person
-    may have been renamed since the meeting)."""
+    may have been renamed since the meeting). A guest row gets ``existing``: the name of the
+    profile that carries the same name by now (then applying adds to it), else None."""
     rows = summary(session_dir)
     if not rows:
         return []
-    names = {p.id: p.name for p in store.list()}
-    live = [r for r in rows if r["id"] in names]
-    if len(live) != len(rows) or any(names[r["id"]] != r["name"] for r in live):
+    profiles = store.list()
+    names = {p.id: p.name for p in profiles}
+    live = [r for r in rows if r.get("guest") or r["id"] in names]
+    renamed = any(not r.get("guest") and names[r["id"]] != r["name"] for r in live)
+    if len(live) != len(rows) or renamed:
         with _lock:
-            keep = [Pending(i.profile_id, names[i.profile_id], i.seconds, i.embeddings)
-                    for i in load(session_dir) if i.profile_id in names]
+            keep = [replace(i, name=i.name if i.guest else names[i.profile_id])
+                    for i in load(session_dir) if i.guest or i.profile_id in names]
             _write(session_dir, keep)
         rows = summary(session_dir)
+    by_name = {p.name.casefold(): p.name for p in profiles}
+    for r in rows:
+        if r.get("guest"):
+            r["existing"] = by_name.get(r["name"].casefold())
     return rows
 
 
@@ -155,12 +199,14 @@ def resolve(
     *,
     apply: list[str] | None = None,
     skip: list[str] | None = None,
+    created: dict[str, Profile] | None = None,
 ) -> dict[str, int]:
-    """Apply the pending samples of the profile ids in ``apply`` and discard those of ``skip``
-    (and of people who no longer exist). Applied or skipped data is deleted; the rest stays
-    pending. Returns ``{profile id: samples added}`` for the applied people."""
+    """Apply the pending samples of the ids in ``apply`` and discard those of ``skip`` (and of
+    people who no longer exist). Applied or skipped data is deleted; the rest stays pending.
+    Returns ``{id: samples added}`` for the applied people. A guest creates a new profile of its
+    name, or extends the one that has the name by now; ``created`` (when given) receives the
+    resulting profile of every applied guest. A guest with a ``reason`` is never applied."""
     apply, skip = set(apply or ()), set(skip or ())
-    tag = f"auto:{Path(session_dir).name}"
     added: dict[str, int] = {}
     with _lock:
         items = load(session_dir)
@@ -168,10 +214,23 @@ def resolve(
         keep: list[Pending] = []
         for item in items:
             pid = item.profile_id
+            if item.guest:
+                if pid in apply and not item.reason:
+                    same = store.find_by_name(item.name)
+                    tag = Path(session_dir).name  # a deliberate choice, like naming a speaker
+                    profile = (store.add_embeddings(same.id, item.embeddings, tag)
+                               if same is not None else
+                               store.create(item.name, item.embeddings, tag))
+                    added[pid] = item.samples
+                    if created is not None:
+                        created[pid] = profile
+                elif pid not in skip:
+                    keep.append(item)  # not chosen, or not applicable (a reason): stays pending
+                continue
             if pid not in existing:
                 continue  # the person was deleted meanwhile
             if pid in apply:
-                store.add_embeddings(pid, item.embeddings, tag)
+                store.add_embeddings(pid, item.embeddings, f"auto:{Path(session_dir).name}")
                 added[pid] = item.samples
             elif pid not in skip:
                 keep.append(item)

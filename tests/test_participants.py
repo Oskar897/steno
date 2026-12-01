@@ -23,7 +23,8 @@ def test_round_trip_cleans_the_content(tmp_path):
     assert written == Participants((A1, B2), 4)
     assert participants.read(tmp_path) == written
     data = json.loads((tmp_path / participants.NAME).read_text(encoding="utf-8"))
-    assert data == {"v": 1, "profiles": [A1, B2], "count": 4}  # ids and a number: no biometrics
+    # ids, names and a number: no biometrics
+    assert data == {"v": 1, "profiles": [A1, B2], "guests": [], "count": 4}
 
 
 def test_damaged_or_odd_files_read_as_empty(tmp_path):
@@ -63,6 +64,50 @@ def test_restrict_keeps_everybody_without_a_list():
     assert participants.restrict(people, Participants()) == people
     assert [p.id for p in participants.restrict(people, Participants((B2,)))] == [B2]
     assert participants.restrict(people, Participants((), 3)) == people  # a count alone: all
+
+
+def test_guests_are_cleaned_and_old_files_without_the_key_still_read(tmp_path):
+    long_name = "x" * (participants.MAX_GUEST_LEN + 1)
+    written = participants.write(tmp_path, Participants(
+        (A1,), 3,
+        ("Dana", "dana", "  Eve   Ek ", "<b>x</b>", "", long_name, 7, "Åsa-Lena (guest)")))
+    assert written.guests == ("Dana", "Eve Ek", "Åsa-Lena (guest)")  # dupes, markup, odd names go
+    data = json.loads((tmp_path / participants.NAME).read_text(encoding="utf-8"))
+    assert data["guests"] == ["Dana", "Eve Ek", "Åsa-Lena (guest)"]  # names only, no voice
+    assert participants.read(tmp_path) == written
+    (tmp_path / participants.NAME).write_text(
+        json.dumps({"v": 1, "profiles": [A1], "count": 2}), encoding="utf-8")  # an older file
+    assert participants.read(tmp_path) == Participants((A1,), 2, ())
+    (tmp_path / participants.NAME).write_text(
+        json.dumps({"profiles": [], "guests": "Dana"}), encoding="utf-8")
+    assert participants.read(tmp_path).guests == ()
+    many = [f"Guest {i}" for i in range(participants.MAX_GUESTS + 5)]
+    assert len(participants.write(tmp_path, Participants((), None, tuple(many))).guests) == (
+        participants.MAX_GUESTS)
+
+
+def test_update_adds_removes_and_replaces_guests(tmp_path):
+    assert participants.update(tmp_path, add_guest="Dana").guests == ("Dana",)
+    assert participants.update(tmp_path, add_guest="dana").guests == ("Dana",)  # no duplicates
+    cur = participants.update(tmp_path, add=A1, add_guest="Eve", count=3)
+    assert cur == Participants((A1,), 3, ("Dana", "Eve"))
+    assert participants.update(tmp_path, remove_guest="DANA").guests == ("Eve",)
+    assert participants.update(tmp_path, remove=A1).guests == ("Eve",)  # people and guests apart
+    assert participants.update(tmp_path, guests=["Fay"]).guests == ("Fay",)
+    assert participants.update(tmp_path, guests=[]).guests == ()
+
+
+def test_a_list_of_guests_alone_restricts_matching_to_no_profiles():
+    class P:
+        def __init__(self, id):
+            self.id = id
+
+    people = [P(A1), P(B2)]
+    guests_only = Participants((), None, ("Dana",))
+    assert guests_only.restricts and not Participants().restricts
+    assert participants.restrict(people, guests_only) == []  # a stranger is nobody's voice
+    mixed = Participants((B2,), None, ("Dana",))
+    assert [p.id for p in participants.restrict(people, mixed)] == [B2]
 
 
 # --------------------------------------------------------------------------- finalize
@@ -120,3 +165,14 @@ def test_finalize_without_a_file_has_no_forced_count(tmp_path):
     session = two_voice_session(tmp_path)
     fz.finalize_session(session, FAST, ProfileStore(), deps=no_audio_deps())
     assert final_meta(session)["num_speakers"] is None
+
+
+def test_finalize_with_guests_only_matches_no_enrolled_person(tmp_path):
+    session = two_voice_session(tmp_path)
+    bob = enrol("Bob", 1)
+    participants.write(session, Participants((), None, ("Dana",)))  # Bob is not here, Dana is
+    fz.finalize_session(session, FAST, ProfileStore(), deps=no_audio_deps())
+    assert "Bob" not in speaker_names(session)
+    participants.update(session, add=bob.id)
+    fz.finalize_session(session, FAST, ProfileStore(), deps=no_audio_deps())
+    assert "Bob" in speaker_names(session)
