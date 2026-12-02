@@ -230,6 +230,15 @@ class PostConfig:
     # centroids' cosine is at most this (0 = never split) ...
     split_min_s: float = 20.0  # ... and the smaller cluster has this many seconds of solo speech
     merge_gap_s: float = 1.0  # same-speaker lines closer than this are joined in final.jsonl
+    # Quiet speech the ASR missed: where the final diarization has speech but the transcript has
+    # (almost) no words, those stretches are decoded again from the kept audio after lifting
+    # their level. Needs kept audio; without it nothing is recovered.
+    recover: bool = True
+    recover_min_speech_s: float = 2.0  # a stretch needs at least this much turn speech ...
+    recover_min_words_per_s: float = 0.5  # ... and fewer words per second of it than this
+    recover_target_rms: float = 0.05  # the stretch is amplified until its 90th-percentile block
+    recover_max_gain: float = 30.0  # level reaches this RMS, by at most this factor
+    recover_min_logprob: float = -1.0  # recovered text less confident than this is dropped
 
 
 @dataclass(frozen=True)

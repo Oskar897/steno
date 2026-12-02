@@ -26,9 +26,15 @@ there is time to do better, and this module does:
      every line with ``--full-asr``) are transcribed again one by one; the new text replaces
      the old only when it is not worse.
    - ``off``: the live draft words are kept.
+   Afterwards, with kept audio, stretches where the diarization hears speech but the text
+   has (almost) no words (a quiet far speaker) are decoded again after a level lift, see
+   ``recover_lines`` (``[post] recover``).
 3. **Words to speakers** (the WhisperX rule): each word goes to the speaker turn it overlaps
-   most, consecutive words of one speaker become a line. Sessions recorded before word
-   timestamps were stored get approximate word times (spread over the line by length).
+   most (partly overlapping turns of different speakers first meet at the middle of their
+   overlap, a shorter turn inside a longer one wins its own span, a word shorter than 50 ms
+   follows its neighbour), consecutive words of one speaker become a line. Sessions recorded
+   before word timestamps were stored get approximate word times (spread over the line by
+   length).
 4. **Names**: a cluster that the user named with ``steno name`` keeps that name (locked,
    by time overlap with the live lines that carried it); enrolled people matched by voice
    keep theirs; the rest are "Speaker N" in order of first appearance. Final speaker ids
@@ -91,6 +97,13 @@ REASR_PAD_S = 0.1
 MAX_MERGED_S = 20.0  # joined same-speaker lines never get longer than this
 NAME_MIN_S = 2.0  # seconds of overlap a cluster needs before it inherits a live name
 ECHO_PAD_S = 0.4  # a mic word this close to a live mic line still counts as inside it
+MIN_WORD_S = 0.05  # a word shorter than this (whisper sometimes gives start == end) has no
+# trustworthy overlap with any turn: it takes the speaker of the neighbouring word
+RECOVER_WINDOW_S = 4.0  # sparse-text detection looks at turn speech in windows of about this
+RECOVER_PAD_S = 0.3  # context decoded around a recovered stretch (its words are cut back)
+RECOVER_CHUNK_S = 25.0  # a recovered stretch is decoded in pieces of at most this
+RECOVER_MAX_WORDS_PER_S = 8.0  # more than this in a recovered stretch is a babbling loop
+NO_SPEECH_MAX = 0.6  # whisper's own threshold: "probably not speech" ...
 
 Progress = Callable[[str, int, int], None]
 
@@ -190,26 +203,59 @@ class FinalLine:
     words: tuple[Word, ...] = ()
 
 
+def resolve_turn_overlaps(
+    turns: Sequence[tuple[float, float, str]]
+) -> list[tuple[float, float, str]]:
+    """Make partially overlapping turns of different speakers meet at the overlap's midpoint.
+
+    Stitched diarization windows overlap by a second or two at a handover (A 55.5-64.4, B
+    62.3-65.1); every word in the overlap would otherwise go to whoever comes first. The
+    earlier turn now ends and the later one starts in the middle of the overlap. A turn fully
+    inside another one (an interjection) is left alone; ``assign_line_words`` lets the
+    shorter turn win inside its span. Turns of one speaker are never touched.
+    """
+    out = [list(t) for t in sorted(turns)]
+    for _ in range(4):  # a cut can expose a new partial overlap further along
+        changed = False
+        for i, first in enumerate(out):
+            for second in out[i + 1 :]:
+                if second[0] >= first[1]:
+                    break
+                if (
+                    first[2] != second[2]
+                    and first[0] < second[0] < first[1] < second[1]  # partial, not contained
+                ):
+                    mid = (second[0] + first[1]) / 2
+                    first[1] = second[0] = mid
+                    changed = True
+        out.sort()
+        if not changed:
+            break
+    return [(a, b, sid) for a, b, sid in out]
+
+
 def assign_line_words(
     words: Sequence[Word], turns: Sequence[tuple[float, float, str]], reach_s: float = 1.5
 ) -> list[tuple[str, list[Word]]]:
     """Group a line's words by speaker: ``[(speaker id, words), ...]`` in time order.
 
-    Every word goes to the turn it overlaps most (the WhisperX rule; the first one on a tie);
-    a word in a gap goes to the nearest turn within ``reach_s``, and a word with no turn
-    that close gets the id ``""``. Consecutive words with the same id form one group.
+    Every word goes to the turn it overlaps most (the WhisperX rule; on a tie the shorter turn,
+    so an interjection inside a longer turn wins its own words); a word in a gap goes to the
+    nearest turn within ``reach_s``, and a word with no turn that close gets the id ``""``.
+    A word shorter than ``MIN_WORD_S`` takes the id of the word before it in the line (of the
+    next one when it is the first). Consecutive words with the same id form one group.
     """
     if not words:
         return []
     lo, hi = words[0].start - reach_s, words[-1].end + reach_s
     near = [t for t in turns if t[1] >= lo and t[0] <= hi]
-    groups: list[tuple[str, list[Word]]] = []
-    for w in words:
-        best, best_ov = "", 0.0
+
+    def lookup(w: Word) -> str:
+        best, best_ov, best_len = "", 0.0, 0.0
         for a, b, sid in near:
             ov = min(w.end, b) - max(w.start, a)
-            if ov > best_ov:
-                best, best_ov = sid, ov
+            if ov > best_ov + 1e-9 or (abs(ov - best_ov) <= 1e-9 and ov > 0 and b - a < best_len):
+                best, best_ov, best_len = sid, ov, b - a
         if not best:
             mid = (w.start + w.end) / 2
             dist = min(
@@ -217,6 +263,20 @@ def assign_line_words(
                 default=(np.inf, ""),
             )
             best = dist[1] if dist[0] <= reach_s else ""
+        return best
+
+    ids: list[str | None] = [
+        None if w.end - w.start < MIN_WORD_S else lookup(w) for w in words
+    ]
+    for i in range(1, len(ids)):  # a very short word follows the word before it ...
+        if ids[i] is None:
+            ids[i] = ids[i - 1]
+    for i in range(len(ids) - 2, -1, -1):  # ... or, at the start of the line, the one after it
+        if ids[i] is None:
+            ids[i] = ids[i + 1]
+    groups: list[tuple[str, list[Word]]] = []
+    for w, sid in zip(words, ids, strict=True):
+        best = lookup(w) if sid is None else sid  # every word is very short: look it up anyway
         if groups and groups[-1][0] == best:
             groups[-1][1].append(w)
         else:
@@ -233,9 +293,10 @@ def build_final_lines(
     came from), so that no text is lost; the caller resolves it to the live label.
     """
     out: list[FinalLine] = []
+    resolved = {name: resolve_turn_overlaps(t) for name, t in turns_by_stream.items()}
     for line in lines:
         words = line_words(line)
-        turns = turns_by_stream.get(line.source, [])
+        turns = resolved.get(line.source, [])
         for sid, group in assign_line_words(words, turns):
             exact = bool(line.words)
             out.append(
@@ -481,6 +542,179 @@ def longform_lines(
     return out, report
 
 
+# --------------------------------------------------------------------------- quiet speech
+
+
+@dataclass
+class RecoveryReport:
+    stretches: int = 0  # pieces of sparse stretches that gave accepted words
+    words: int = 0  # words that came out and were added
+    found: int = 0  # stretches with turn speech and (almost) no words
+    note: str | None = None  # why nothing (or not everything) was done
+    seconds: float = 0.0
+
+
+def find_sparse_stretches(
+    turns: Sequence[tuple[float, float, str]],
+    words: Sequence[Word],
+    min_speech_s: float,
+    min_words_per_s: float,
+    window_s: float = RECOVER_WINDOW_S,
+) -> list[tuple[float, float]]:
+    """Stretches of one stream where the diarization hears speech but the text has few words.
+
+    The union of the turns is cut into windows of about ``window_s``; a window is sparse when
+    it has fewer words (by midpoint) than ``min_words_per_s`` per second of its turn speech.
+    Neighbouring sparse windows are joined, and joined stretches under ``min_speech_s`` seconds
+    are ignored.
+    """
+    mids = np.array(sorted((w.start + w.end) / 2 for w in words), dtype=np.float64)
+    sparse: list[tuple[float, float]] = []
+    for a, b in merge_spans([(t[0], t[1]) for t in turns]):
+        n = max(1, int((b - a) / window_s))
+        edges = np.linspace(a, b, n + 1)
+        for lo, hi in zip(edges[:-1], edges[1:], strict=True):
+            count = int(np.searchsorted(mids, hi, "left") - np.searchsorted(mids, lo, "left"))
+            if hi - lo >= min_speech_s * 0.5 and count < (hi - lo) * min_words_per_s:
+                sparse.append((float(lo), float(hi)))
+    out: list[tuple[float, float]] = []
+    for lo, hi in sparse:
+        if out and lo <= out[-1][1] + 1e-6:
+            out[-1] = (out[-1][0], hi)
+        else:
+            out.append((lo, hi))
+    return [(a, b) for a, b in out if b - a >= min_speech_s]
+
+
+def accept_recovered(
+    res: AsrResult, span_s: float, *, max_compression: float, min_logprob: float,
+    nospeech_logprob: float,
+) -> bool:
+    """The hallucination guards for text decoded from a stretch the first pass left empty.
+
+    Re-decoding noise is what such a pass is most likely to produce, so a result must have
+    words, must not loop (compression ratio), must not be an implausible word rate, must
+    not be low-confidence (average log-probability) and must not be flagged by the model as
+    probably not speech while only moderately confident (Whisper's own rule).
+    """
+    text = res.text.strip()
+    if not text.strip(" .,!?-…") or not res.words:
+        return False
+    if len(text) >= 24 and compression_ratio(text) > max_compression:
+        return False
+    if len(res.words) > max(span_s, 1.0) * RECOVER_MAX_WORDS_PER_S:
+        return False
+    if res.avg_logprob is not None and res.avg_logprob < min_logprob:
+        return False
+    if (
+        res.no_speech_prob is not None
+        and res.no_speech_prob > NO_SPEECH_MAX
+        and (res.avg_logprob is None or res.avg_logprob < nospeech_logprob)
+    ):
+        return False
+    return True
+
+
+def lift_level(clip: np.ndarray, target: float, max_gain: float) -> np.ndarray:
+    """``clip`` amplified (``AutoGain``: never attenuated) until its loud blocks hit ``target``."""
+    from steno.vad import AutoGain
+
+    gain = AutoGain(target, max_gain, history_s=len(clip) / SAMPLE_RATE + 1.0)
+    factor = gain.update(clip)
+    if factor <= 1.0:
+        return clip
+    return np.clip(clip * factor, -1.0, 1.0).astype(np.float32)
+
+
+def _decode_chunks(
+    a: float, b: float, timeline: LanguageTimeline | None, chunk_s: float = RECOVER_CHUNK_S
+) -> list[tuple[float, float]]:
+    """``[a, b]`` cut at language changes of the timeline and into pieces of <= ``chunk_s``."""
+    spans = [(x, y) for x, y, _ in timeline.spans(a, b)] if timeline is not None else [(a, b)]
+    out: list[tuple[float, float]] = []
+    for x, y in spans or [(a, b)]:
+        n = max(1, int(np.ceil((y - x) / chunk_s - 1e-9)))
+        edges = np.linspace(x, y, n + 1)
+        out.extend((float(p), float(q)) for p, q in zip(edges[:-1], edges[1:], strict=True))
+    return [(x, y) for x, y in out if y - x >= 0.5]
+
+
+def recover_lines(
+    stretches: dict[str, list[tuple[float, float]]],
+    audio_of: Callable[[str], np.ndarray | None],
+    transcriber_of: Callable[[], Any],
+    origins: dict[str, float],
+    timeline: LanguageTimeline | None,
+    existing: Sequence[Line],
+    live: Sequence[Line],
+    cfg: Config,
+    progress: Progress | None = None,
+) -> tuple[list[Line], RecoveryReport]:
+    """Decode the sparse ``stretches`` again from the kept audio; the new lines (not yet
+    assigned to speakers) and a report. ``audio_of(stream)`` is None without kept audio.
+
+    Each stretch is lifted to a normal level first (``lift_level``), decoded with the model of
+    its language (``[post] asr_model`` / ``english_model``, by the timeline), checked by
+    ``accept_recovered`` and cut back to the stretch (words elsewhere already exist). Mic words
+    that overlap loopback speech the live pass did not accept are dropped like in the long-form
+    echo rule.
+    """
+    p = cfg.post
+    report = RecoveryReport(found=sum(len(v) for v in stretches.values()))
+    t_begin = time.perf_counter()
+    if not report.found:
+        return [], report
+    missing = [n for n, v in stretches.items() if v and audio_of(n) is None]
+    work = {n: v for n, v in stretches.items() if v and n not in missing}
+    if missing:
+        report.note = "no kept audio for " + ", ".join(sorted(missing))
+    if not work:
+        return [], report
+    pieces = [(n, c) for n, spans in sorted(work.items()) for a, b in spans
+              for c in _decode_chunks(a, b, timeline)]
+    transcriber = transcriber_of()
+    echo_loop = [(ln.t_start, ln.t_end) for ln in list(existing) + list(live)
+                 if ln.source == "loopback"]
+    live_mic = [(ln.t_start, ln.t_end) for ln in live if ln.source == "mic"]
+    out: list[Line] = []
+    touched: set[tuple[str, float, float]] = set()
+    for i, (name, (a, b)) in enumerate(pieces):
+        _say(progress, "recovering quiet speech", i, len(pieces))
+        samples = audio_of(name)
+        assert samples is not None
+        off = origins.get(name, 0.0)
+        c0 = max(0.0, a - off - RECOVER_PAD_S)
+        c1 = min(len(samples) / SAMPLE_RATE, b - off + RECOVER_PAD_S)
+        clip = samples[int(c0 * SAMPLE_RATE) : int(c1 * SAMPLE_RATE)]
+        if len(clip) < 0.5 * SAMPLE_RATE:
+            continue
+        clip = lift_level(clip, p.recover_target_rms, p.recover_max_gain)
+        try:
+            res = _transcribe_clip(transcriber, clip, p.asr_beam_size, at=a)
+        except Exception:
+            log.exception("Re-decoding the quiet stretch %.1f-%.1f s of %s failed", a, b, name)
+            continue
+        if not accept_recovered(
+            res, b - a, max_compression=p.asr_max_compression, min_logprob=p.recover_min_logprob,
+            nospeech_logprob=p.asr_min_logprob,
+        ):
+            continue
+        shifted = [Word(w.start + c0 + off, w.end + c0 + off, w.text) for w in res.words]
+        ws = clip_words(shifted, a, b)
+        if name == "mic" and cfg.echo.enabled and echo_loop:
+            ws, _ = drop_echo_words(ws, live_mic, echo_loop)
+        if not ws:
+            continue
+        line = Line(0, name, ws[0].start, ws[-1].end, " ".join(w.text for w in ws),
+                    res.lang or DEFAULT_MODE, ws, res.avg_logprob, redone=True)
+        out.append(replace(line, seq=nearest_live_seq(line, list(live))))
+        report.words += len(ws)
+        touched.add((name, round(a, 3), round(b, 3)))
+    report.stretches = len(touched)
+    report.seconds = time.perf_counter() - t_begin
+    return out, report
+
+
 # --------------------------------------------------------------------------- names
 
 
@@ -626,6 +860,7 @@ class FinalizeResult:
     revised: int = 0  # refined mode: live lines whose text is a refine revision
     fell_back: bool = False  # refined mode asked for, but the session had no revisions
     diar_source: str = ""  # fast: "incremental" (diar.bin) or "windows" (windows.bin)
+    recovery: RecoveryReport | None = None  # None: not attempted (disabled, off mode, no turns)
 
 
 def load_flac(path: Path) -> np.ndarray:
@@ -791,6 +1026,7 @@ def finalize_session(
     ]
     redone = 0
     report: LongformReport | None = None
+    transcriber: Any = None  # built when the first pass needs it; recovery reuses it
     timeline = LanguageTimeline.from_meta(meta, default=mode_of(cfg.asr.language) or DEFAULT_MODE)
     if mode == "longform":
         transcriber = (deps.transcriber_factory
@@ -831,10 +1067,39 @@ def finalize_session(
                                    lang=res.lang or ln.lang, redone=True)
                 redone += 1
 
-    # 3. words -> speakers ---------------------------------------------------------------
     by_stream: dict[str, list[tuple[float, float, str]]] = {}
     for t in diar.turns:
         by_stream.setdefault(t.stream, []).append((t.t_start, t.t_end, names[t.cluster].speaker_id))
+
+    # 2b. quiet speech the ASR missed ------------------------------------------------------
+    recovery: RecoveryReport | None = None
+    if cfg.post.recover and by_stream and mode != "off":
+        sparse = {
+            name: find_sparse_stretches(
+                turns, [w for ln in lines if ln.source == name for w in line_words(ln)],
+                cfg.post.recover_min_speech_s, cfg.post.recover_min_words_per_s)
+            for name, turns in by_stream.items()
+        }
+
+        def audio_of(name: str) -> np.ndarray | None:
+            if name not in audio and name in kept:
+                audio[name] = loader(kept[name])
+            return audio.get(name)
+
+        def transcriber_of() -> Any:
+            nonlocal transcriber
+            if transcriber is None:
+                transcriber = (deps.transcriber_factory
+                               or _default_transcriber(cfg, timeline, meta))()
+                _load(transcriber, cfg.post.asr_model)
+            return transcriber
+
+        new_lines, recovery = recover_lines(
+            sparse, lambda n: audio_of(n) if n in kept else None, transcriber_of, origins,
+            timeline, lines, [Line.from_segment(s) for s in live], cfg, progress)
+        lines = sorted(lines + new_lines, key=lambda ln: (ln.t_start, ln.t_end))
+
+    # 3. words -> speakers ---------------------------------------------------------------
     final_lines = merge_lines(build_final_lines(lines, by_stream), cfg.post.merge_gap_s)
 
     # 4. write ---------------------------------------------------------------------------
@@ -886,7 +1151,7 @@ def finalize_session(
     result = FinalizeResult(
         len(out), len(live), redone, len(flagged), sorted(speakers, key=lambda t: -t[2]),
         time.perf_counter() - t_begin, audio_s, fix_report, diar_seconds, mode, report,
-        diarization, revised, fell_back, diar_source,
+        diarization, revised, fell_back, diar_source, recovery,
     )
     _write_outputs(session_dir, out, names, result, cfg, num_speakers, full_asr)
     if (session_dir / labels.REASSIGN_NAME).is_file():  # final.md shows the user's corrections
@@ -987,6 +1252,8 @@ def _write_outputs(
         "diarization": (
             "pyannote-segmentation-3.0 + CAM++ + spectral clustering"
             if result.diarization == "thorough"
+            else "live pyannote windows + CAM++ (diar.bin) + spectral clustering (fast)"
+            if result.diarization == "fast" and result.diar_source == "incremental"
             else "live window embeddings + spectral clustering (fast)"
             if result.diarization == "fast"
             else "none (live speaker labels)"
@@ -1009,6 +1276,9 @@ def _write_outputs(
             "streams_kept_live": result.longform.fallback,
             "seconds": round(result.longform.seconds, 1),
         },
+        "recovered_stretches": None if result.recovery is None else result.recovery.stretches,
+        "recovered_words": None if result.recovery is None else result.recovery.words,
+        "recovery_note": None if result.recovery is None else result.recovery.note,
         "num_speakers": num_speakers,
         "llm_fix": result.llm_fix,
         "seconds": round(result.seconds, 1),

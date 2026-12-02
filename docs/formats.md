@@ -232,7 +232,10 @@ or `none` when the session has no window embeddings: the live labels are kept),
 asked for, but the session had no revisions and has kept audio), `asr_redone` / `asr_flagged` (selective: lines transcribed
 again / considered; longform: `asr_redone` = long-form lines before speaker splitting),
 `full_asr` (selective mode only), `longform` (`null` unless longform: `lines`, `words`,
-`echo_words_dropped`, `streams_kept_live`, `seconds`), `num_speakers`, `llm_fix` (counts and
+`echo_words_dropped`, `streams_kept_live`, `seconds`), `recovered_stretches` / `recovered_words` /
+`recovery_note` (quiet-speech recovery below; `null` when it did not run, `recovery_note` says
+e.g. `no kept audio for mic`), `diarization` (a text naming the method that was used,
+including `diar.bin` for the incremental source), `num_speakers`, `llm_fix` (counts and
 the rejected edits, which contain transcript text) and timings. No biometric data.
 
 Where the words come from (`[post] asr_mode`): in `refined` (default) the best text of the live
@@ -247,6 +250,23 @@ covers (`speaker_id` `U`), and (2) the echo rule below. A stream with no kept au
 long-form pass fails, or one in which the model finds no speech although the live pass did
 keeps its live lines (`streams_kept_live`). In `selective` only low-confidence live lines are
 transcribed again (`--full-asr`: all); in `off` the live draft words are kept.
+
+Recovery of quiet speech (`[post] recover`, on by default; needs kept audio, and does nothing
+without it, noted in `recovery_note`; not in `asr_mode = "off"`). A far-away speaker can be 15
+dB quieter than the near one: the diarization finds their turns, but the live pass and refine
+wrote little or no text for them. After the text pass, per stream, the union of the final turns
+is cut into windows of about 4 s; a window with fewer than `recover_min_words_per_s` words per
+second of turn speech is sparse, neighbouring sparse windows are joined and joined stretches
+with at least `recover_min_speech_s` seconds are decoded again from the kept audio: lifted
+first (`vad.AutoGain` logic, 90th-percentile block level to `recover_target_rms` by at most
+`recover_max_gain`), with the model of the language timeline for that time range (`[post]
+asr_model` / `english_model`), in pieces of at most 25 s. A result is dropped when it has no
+words, loops (`asr_max_compression`), has an implausible word rate, an average log-probability
+under `recover_min_logprob`, or a no-speech probability over 0.6 with log-probability under
+`asr_min_logprob`; mic words that overlap loopback speech are dropped by the echo rule below.
+Accepted words (cut back to the stretch) become new lines and go through the usual word
+assignment, so they get the speaker of the turn they lie in. Cost: decoding time of the sparse
+stretches only (a few seconds of CPU per 10 s of stretch with a medium model).
 
 Echo rule (longform, sessions with both streams and `[echo] enabled`): the live engine drops
 mic utterances that are the loopback audio leaking into the mic and records nothing about
@@ -278,7 +298,11 @@ kept if the smaller cluster has >= `post.split_min_s` seconds of solo speech and
 between the two centroids is <= `post.split_cos` (one dominant speaker plus a quiet one is
 otherwise counted as one). Local speakers are linked to the clusters (two that overlap in time never
 share one), stitched over the overlapping windows, and the clusters are matched to enrolled
-profiles. Each ASR word goes to the speaker turn it overlaps most. A cluster whose time
+profiles. Each ASR word goes to the speaker turn it overlaps most; stitched windows make turns
+of different speakers overlap by a second or two at a handover, so partially overlapping turns
+first meet at the middle of the overlap, a turn fully inside another (an interjection) keeps its
+span and wins it (on a tie the shorter turn), and a word shorter than 50 ms (Whisper sometimes
+gives `start == end`) takes the speaker of the word before it in the line. A cluster whose time
 coincides with live lines named by the user (`steno name`) takes that name and keeps it
 (locked); live profile matches also keep their names.
 

@@ -36,6 +36,7 @@ class AsrResult:
     lang: str
     words: list[Word]
     avg_logprob: float | None = None  # duration-weighted mean over the model's segments
+    no_speech_prob: float | None = None  # same weighting: the model's "this is not speech"
 
 
 @dataclass(frozen=True)
@@ -177,7 +178,15 @@ class WhisperTranscriber:
                 if getattr(s, "avg_logprob", None) is not None
             ]
         )
-        return AsrResult(text, info.language or (self._language or ""), words, logprob)
+        no_speech = weighted_logprob(
+            [
+                (float(s.no_speech_prob), float(s.end - s.start))
+                for s in segments
+                if getattr(s, "no_speech_prob", None) is not None
+            ]
+        )
+        return AsrResult(text, info.language or (self._language or ""), words, logprob,
+                         no_speech)
 
 
     def transcribe_longform(

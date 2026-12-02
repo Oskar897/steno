@@ -295,7 +295,8 @@ def test_finalize_longform_replaces_live_text_and_assigns_words_to_turns(tmp_pat
     assert text.split() == [w for sg in lf_script() for w in sg.text.split()]  # every word once
     by_word = {w[2]: s for s in final for w in (s.words or [])}
     assert by_word["alpha"].speaker == "Alice"  # locked name carried over
-    assert by_word["india"].speaker == "Speaker 2"
+    assert by_word["india"].speaker == "Alice"  # A interjects 14-16 s inside B's turn: she wins it
+    assert by_word["kilo"].speaker == "Speaker 2"
     assert by_word["mike"].speaker == "Alice"
     # the segment 8.2-13.0 is cut at the speaker change
     assert by_word["ten"].speaker == "Alice" and by_word["thirteen"].speaker == "Speaker 2"

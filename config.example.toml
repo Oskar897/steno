@@ -187,6 +187,12 @@ split_cos = 0.78             # clustering found one speaker: still accept a 2-wa
                              # centroids' cosine is at most this (0 = never) ...
 split_min_s = 20.0           # ... and the smaller cluster has this many seconds of solo speech
 merge_gap_s = 1.0            # same-speaker lines closer than this are joined
+recover = true               # kept audio only: decode stretches with speech turns but (almost) no words again
+recover_min_speech_s = 2.0   # ... a stretch needs this much turn speech
+recover_min_words_per_s = 0.5  # ... and fewer words per second of it than this
+recover_target_rms = 0.05    # the stretch is amplified until its loud blocks reach this RMS ...
+recover_max_gain = 30.0      # ... by at most this factor
+recover_min_logprob = -1.0   # recovered text below this average log-probability is dropped
 
 [llm]
 # `steno summary` / `steno todo` / `steno clean` / `steno finalize --llm-fix` call the Claude Code CLI
