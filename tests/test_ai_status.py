@@ -272,6 +272,22 @@ def test_suggest_title_sends_the_start_and_cleans_the_reply(tmp_path):
     assert "Alice: Jag skickar rapporten" in rec.calls[0][1]["input"]
     assert "title" in rec.system_prompts[0].lower() and "{language}" not in rec.system_prompts[0]
     assert rec.calls[0][0][rec.calls[0][0].index("--model") + 1] == "haiku"  # from [llm]
+    assert "in English" in rec.system_prompts[0]  # title_language defaults to English
+
+
+def test_title_language_follows_the_setting(tmp_path):
+    from steno import settings
+
+    session = make_session(tmp_path)
+    settings.update({"title_language": "sv"})
+    rec = Recorder("Rapport och budget")
+    llm.suggest_title(session, CFG, rec)
+    assert "in Swedish" in rec.system_prompts[0]
+    rec2 = Recorder("Report and budget")
+    llm.suggest_title(session, CFG, rec2, language="en")
+    assert "in English" in rec2.system_prompts[0]
+    settings.update({"title_language": "de"})  # invalid values are ignored
+    assert settings.load().title_language == "sv"
 
 
 def test_suggest_title_refuses_tiny_or_unusable_cases(tmp_path):

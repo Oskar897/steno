@@ -21,6 +21,7 @@ THEMES = ("system", "dark", "light")
 UI_SCALES = (90, 100, 110, 125, 140)  # interface size in percent
 INTENSITIES = ("subtle", "medium", "strong")
 PALETTES = ("default", "mono", "teal", "wine", "vintage", "deepsea")
+TITLE_LANGUAGES = ("en", "sv")  # language of automatic meeting titles
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -38,6 +39,8 @@ class AppSettings:
     # Words the meetings use (product names, course codes, people's names): the clean-up
     # gets them as the right spelling of what the speech recognition misheard.
     glossary: list[str] = field(default_factory=list)
+    # Language of automatic meeting titles (they become folder names): "en" or "sv".
+    title_language: str = "en"
     # Look of the desktop app: "system" follows Windows' app mode, or "dark" / "light".
     theme: str = "system"
     # Accent colours (surfaces stay grey): one of PALETTES, each with a dark and a light variant.
@@ -98,6 +101,9 @@ def from_dict(data: dict[str, Any], base: AppSettings | None = None) -> AppSetti
                 updates[f.name] = value
         elif f.name == "palette":
             if value in PALETTES:
+                updates[f.name] = value
+        elif f.name == "title_language":
+            if value in TITLE_LANGUAGES:
                 updates[f.name] = value
         elif isinstance(value, bool):
             updates[f.name] = value

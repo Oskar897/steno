@@ -501,6 +501,8 @@ class UiApp:
             raise ApiError(400, f"ui_scale must be one of: {allowed}")
         if "intensity" in body and body["intensity"] not in settings.INTENSITIES:
             raise ApiError(400, "intensity must be subtle, medium or strong")
+        if "title_language" in body and body["title_language"] not in settings.TITLE_LANGUAGES:
+            raise ApiError(400, "title_language must be en or sv")
         if "palette" in body and body["palette"] not in settings.PALETTES:
             raise ApiError(400, "palette must be one of: " + ", ".join(settings.PALETTES))
         s = settings.update(body)

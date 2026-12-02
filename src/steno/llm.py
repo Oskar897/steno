@@ -573,14 +573,23 @@ def clean_title_reply(text: str) -> str | None:
 
 
 def suggest_title(
-    session_dir: Path, cfg: LlmConfig, runner: Runner | None = None
+    session_dir: Path, cfg: LlmConfig, runner: Runner | None = None,
+    language: str | None = None,
 ) -> str:
-    """A short title for the meeting, from the best transcript text (nothing is written)."""
+    """A short title for the meeting, from the best transcript text (nothing is written).
+
+    ``language`` ("en" or "sv") is the language of the title, whatever the meeting's
+    language; None = the app setting ``title_language`` (default English).
+    """
     segments, _ = load_transcript(session_dir)
     text = sample_for_title(segments)
     if len(text) < TITLE_MIN_CHARS:
         raise LlmError("too little text to name the meeting")
-    title = clean_title_reply(run_claude(load_prompt("title"), text, cfg, runner))
+    if language is None:
+        from steno import settings
+
+        language = settings.load().title_language
+    title = clean_title_reply(run_claude(load_prompt("title", language), text, cfg, runner))
     if title is None:
         raise LlmError("the model did not return a usable title")
     return title

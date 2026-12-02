@@ -860,7 +860,7 @@ function showIntro() {
 
 const AUTO = [
   ["auto_finalize", "Sort out speakers automatically", "A few seconds after Stop, on this computer: who said what is worked out again from the whole meeting, more accurately than live. No kept audio needed."],
-  ["auto_title", "Automatic title", "Claude names a meeting you left untitled from what was said, e.g. \"Budgetgenomgång Q1\". A title you type is never replaced. Per meeting: the Auto title switch next to the title field."],
+  ["auto_title", "Automatic title", "Claude names a meeting you left untitled from what was said, e.g. \"Q1 budget review\", in the title language below. A title you type is never replaced. Per meeting: the Auto title switch next to the title field."],
   ["auto_clean", "Clean up automatically", "After a recording stops, Claude fixes misheard words and punctuation."],
   ["auto_summary", "Summary automatically", "Then writes summary.md in the meeting folder."],
   ["auto_todo", "To-do automatically", "Then writes todo.md with explicit commitments."],
@@ -978,6 +978,23 @@ async function loadSettings() {
   page.append(h("h2", { class: "set-h", text: "After a meeting" }),
     h("p", { class: "set-hint", text: "Runs in this order once you press Stop. Title, Clean up, Summary and To-do use Claude, about 10-30 s each. Off: use the buttons on each meeting." }),
     group);
+  const tl = h("div", { class: "seg-ctl", role: "radiogroup", "aria-label": "Title language" });
+  let titleLang = s.title_language === "sv" ? "sv" : "en";
+  const paintTl = () => {
+    for (const b of tl.children) {
+      const on = b.dataset.v === titleLang;
+      b.classList.toggle("on", on); b.setAttribute("aria-checked", String(on));
+    }
+  };
+  for (const [v, label] of [["en", "English"], ["sv", "Svenska"]]) {
+    tl.append(h("button", { type: "button", role: "radio", "data-v": v, text: label,
+      onclick: async () => {
+        const old = titleLang; titleLang = v; paintTl();
+        const res = await guarded(() => api("POST", "/api/settings", { title_language: v }));
+        if (!res) { titleLang = old; paintTl(); }
+      } }));
+  }
+  paintTl();
   for (const [key, label, sub] of AUTO) {
     const box2 = h("input", { type: "checkbox", class: "switch", id: `set-${key}` });
     box2.checked = !!s[key];
@@ -989,6 +1006,8 @@ async function loadSettings() {
     group.append(h("label", { class: "set-row", for: `set-${key}` },
       h("div", { class: "pn" }, h("div", { text: label }), h("div", { class: "sub", text: sub })), box2));
   }
+  group.append(h("div", { class: "set-row static" },
+    h("div", { class: "pn" }, h("div", { text: "Title language" }), h("div", { class: "sub", text: "Language of automatic titles, which also name the meeting folders. English by default, whatever language the meeting is in." })), tl));
   const area = h("textarea", { class: "text set-area", id: "set-glossary", rows: "6", maxlength: "8000",
     placeholder: "One per line, e.g.\nJira\nCanvas\nClaude Code", spellcheck: "false" });
   area.value = (s.glossary || []).join("\n");
