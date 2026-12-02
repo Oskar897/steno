@@ -229,7 +229,9 @@ layer keep working on it. `steno show --final` prints the final transcript, `ste
   neighbours on both sides are one other speaker (gaps under 0.5 s) is merged into them, unless
   it is a standalone reply (capitalised and ending in `.?!…`, or only `yeah`, `okay`, `mhm`,
   `ja`, `nej`, `precis`, ...). Same-speaker lines under 0.3 s apart, the first without a full
-  stop, are joined. Lines the user corrected ("Who is this?", `reassign.json`) and lines with an
+  stop, are joined. A full stop inside a line that is followed by a lower-case word (a seam
+  where two refine windows meet: "a good plan. at all.") is dropped; `?`, `!`, `...`,
+  abbreviations (`e.g.`, `t.ex.`, `Dr.`), initials and numbers are left alone. Lines the user corrected ("Who is this?", `reassign.json`) and lines with an
   unknown speaker (`U`) are never changed.
 - `words` and `avg_logprob` are as in the live file (lines that were transcribed again carry
   the new values; a joined line carries the mean confidence). Lines from sessions without word
@@ -247,7 +249,7 @@ again / considered; longform: `asr_redone` = long-form lines before speaker spli
 `echo_words_dropped`, `streams_kept_live`, `seconds`), `recovered_stretches` / `recovered_words` /
 `recovery_note` (quiet-speech recovery below; `null` when it did not run, `recovery_note` says
 e.g. `no kept audio for mic`), `line_repairs` (`null` when `[post] repair_lines` is off, else `snapped`: speaker changes moved to a
-sentence boundary, `merged`: lines absorbed into a neighbour), `diarization` (a text naming the method that was used,
+sentence boundary, `merged`: lines absorbed into a neighbour, `seams`: stray full stops inside a line removed), `diarization` (a text naming the method that was used,
 including `diar.bin` for the incremental source), `num_speakers`, `llm_fix` (counts and
 the rejected edits, which contain transcript text) and timings. No biometric data.
 
@@ -327,7 +329,11 @@ else the live transcript with current speaker names) to the Claude Code CLI as
 (`src/steno/prompts/clean.md`): misrecognised words (above all English terms spelled the way
 they sound in Swedish), obvious ASR garbage, punctuation and casing, and immediate stutter
 duplicates ("jag jag" -> "Jag"; emphasis such as "nej nej" is kept). It must not paraphrase,
-summarise, translate or remove content; fillers stay. Only text is sent, never audio.
+summarise, translate or remove content; fillers stay. The prompt names the meeting's language
+from the language timeline in `session.json` (`en`: English, with examples of misheard English
+terms; `sv`: Swedish, with the Swedish spellings of English words; `auto` or a meeting whose
+language changed: "Swedish and English (the language of each line)"); a session without one
+uses `[llm] language`. Only text is sent, never audio.
 `transcript.jsonl` and `final.jsonl` are never changed. `--dry-run` shows the edits and which
 ones pass validation and writes nothing.
 
@@ -370,7 +376,9 @@ Both send transcript *text* (never audio) to the Claude Code CLI (`claude -p`, t
 own login, no API key) and are described by prompts in `src/steno/prompts/`. They use
 `[llm] summary_model` (default `sonnet`; `model`, default `haiku`, is for clean-up, fix and
 the title). Before the transcript they send a short context block: the meeting date, its
-title, the speaker labels and the glossary from the app's settings.
+title, the meeting language when `session.json` records one ("Meeting language: English"), the
+speaker labels and the glossary from the app's settings. The language of the output stays
+`[llm] language`.
 
 `summary.md`: Markdown with an overview, key points, decisions, tentative items and open
 questions, headings and text in `[llm] language` (Swedish: Översikt, Huvudpunkter, Beslut,

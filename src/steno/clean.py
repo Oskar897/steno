@@ -316,6 +316,32 @@ class CleanResult:
     written: bool
 
 
+SWEDISH_NOTE = "The ASR model usually spells those English words the way they sound in Swedish."
+ENGLISH_NOTE = ("The ASR model sometimes mishears or splits technical terms, product names and "
+                "acronyms, and may spell names and non-English words the way they sound.")
+MIXED_NOTE = ("In Swedish lines the ASR model usually spells English words the way they sound "
+              "in Swedish; in English lines it sometimes mishears or splits technical terms, "
+              "product names and acronyms.")
+SWEDISH_EXAMPLES = ('"djitthubb" -> "GitHub", "dokker kontejner" -> "Docker container", '
+                    '"rann taim" -> "runtime"')
+ENGLISH_EXAMPLES = '"git hub" -> "GitHub", "post gress" -> "Postgres", "run time" -> "runtime"'
+_NOTES = {"sv": (SWEDISH_NOTE, SWEDISH_EXAMPLES), "en": (ENGLISH_NOTE, ENGLISH_EXAMPLES),
+          "auto": (MIXED_NOTE, f"{SWEDISH_EXAMPLES} (Swedish lines), "
+                               f"{ENGLISH_EXAMPLES} (English lines)")}
+
+
+def clean_prompt(session_dir: Path, cfg: LlmConfig) -> str:
+    """The clean-up instructions, told the language of this meeting: from the session's
+    language timeline (``sv``, ``en``, or ``auto`` for a mix), else the ``[llm] language``."""
+    mode = llm.meeting_language(session_dir) or cfg.language.strip().lower()
+    if mode not in _NOTES:  # another language: no Swedish-specific wording
+        return llm.load_prompt("clean", cfg.language, spelling_note=ENGLISH_NOTE,
+                               term_examples=ENGLISH_EXAMPLES)
+    note, examples = _NOTES[mode]
+    return llm.load_prompt("clean", mode, language=llm.MODE_PHRASES[mode], spelling_note=note,
+                           term_examples=examples)
+
+
 def clean_session(
     session_dir: Path,
     cfg: LlmConfig,
@@ -339,7 +365,7 @@ def clean_session(
         from steno import settings
 
         glossary = settings.load().glossary
-    prompt = llm.load_prompt("clean", cfg.language) + glossary_section(glossary)
+    prompt = clean_prompt(session_dir, cfg) + glossary_section(glossary)
     original = {s.seq: s.text for s in segments}
     texts = dict(original)
     known = {w.casefold() for t in original.values() for w in _words(t)}

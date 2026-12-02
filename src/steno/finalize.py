@@ -368,6 +368,41 @@ PROTECT_MIN_OVERLAP_S = 0.15  # a line this much inside a user correction is lef
 class RepairReport:
     snapped: int = 0  # speaker changes moved to a sentence boundary
     merged: int = 0  # lines absorbed into a neighbour (splices and unfinished sentences)
+    seams: int = 0  # stray full stops inside a line removed (``drop_seam_periods``)
+
+
+ABBREVIATIONS = frozenset({
+    "dr", "mr", "mrs", "ms", "prof", "st", "vs", "etc", "inc", "ltd", "jr", "sr", "approx",
+    "osv", "dvs", "mfl", "ca", "kl", "nr", "fr", "tel", "ex",
+})  # a full stop after these is no sentence end, so a lower-case word may follow
+
+
+def _seam_period(word: str, nxt: str) -> bool:
+    """``word`` ends in a lone full stop, ``nxt`` starts lower-case, and ``word`` is no
+    abbreviation, initial or number: the full stop is a seam artefact (``drop_seam_periods``)."""
+    if not (word.endswith(".") and starts_lower(nxt)):
+        return False
+    core = word[:-1]
+    return (len(core) > 1 and core[-1].isalpha() and "." not in core
+            and core.casefold() not in ABBREVIATIONS)
+
+
+def drop_seam_periods(fl: FinalLine) -> tuple[FinalLine, int]:
+    """Remove a full stop that is followed by a lower-case word in the same line.
+
+    Where the texts of two refine windows meet, a line can read "...a bad idea. at all.":
+    a sentence end that the next window's words contradict. Only ``.`` is dropped (not ``...``,
+    ``?``, ``!``, abbreviations such as ``e.g.`` / ``t.ex.`` / ``Dr.``, initials or numbers).
+    Returns the line and the number of full stops removed.
+    """
+    ws = fl.words
+    bad = [i for i in range(len(ws) - 1) if _seam_period(ws[i].text, ws[i + 1].text)]
+    if not bad:
+        return fl, 0
+    fixed = list(ws)
+    for i in bad:
+        fixed[i] = replace(ws[i], text=ws[i].text[:-1])
+    return replace(fl, text=" ".join(w.text for w in fixed), words=tuple(fixed)), len(bad)
 
 
 def ends_sentence(text: str) -> bool:
@@ -553,6 +588,11 @@ def _repair_stream(
             report.merged += 1
         else:
             final.append(fl)
+    # 4. a full stop inside a line, before a lower-case word (where two refine windows meet)
+    for i, fl in enumerate(final):
+        if _repairable(fl, protected=protected):
+            final[i], n = drop_seam_periods(fl)
+            report.seams += n
     return final
 
 
@@ -580,6 +620,8 @@ def repair_lines(
        line that open a capitalised sentence after a full stop move to the later speaker.
     3. *Unfinished*: lines of one speaker closer than ``unfinished_gap_s``, the first not
        ending in terminal punctuation, are joined (``merge_lines`` usually did it already).
+    4. *Seams*: a word ending in a lone full stop followed by a lower-case word in the same line
+       loses the full stop (``drop_seam_periods``; abbreviations, initials and numbers keep it).
     """
     report = RepairReport()
     by_source: dict[str, list[FinalLine]] = {}
@@ -1534,7 +1576,8 @@ def _write_outputs(
         "recovered_words": None if result.recovery is None else result.recovery.words,
         "recovery_note": None if result.recovery is None else result.recovery.note,
         "line_repairs": None if result.repairs is None else {
-            "snapped": result.repairs.snapped, "merged": result.repairs.merged},
+            "snapped": result.repairs.snapped, "merged": result.repairs.merged,
+            "seams": result.repairs.seams},
         "num_speakers": num_speakers,
         "llm_fix": result.llm_fix,
         "seconds": round(result.seconds, 1),

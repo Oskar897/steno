@@ -111,9 +111,14 @@ def _json_of(text: str) -> dict[str, Any] | None:
 # --------------------------------------------------------------------------- the CLI
 
 
-def load_prompt(name: str, language: str = "sv") -> str:
+def load_prompt(name: str, language: str = "sv", /, **fields: str) -> str:
+    """A prompt from ``steno/prompts``; ``{language}`` becomes the language phrase and every
+    other ``{key}`` named in ``fields`` its value (``fields`` may override ``language``)."""
     text = (resources.files("steno") / "prompts" / f"{name}.md").read_text(encoding="utf-8")
-    return text.replace("{language}", language_phrase(language))
+    fields = {"language": language_phrase(language), **fields}
+    for key, value in fields.items():
+        text = text.replace("{" + key + "}", value)
+    return text
 
 
 def language_phrase(code: str) -> str:
@@ -121,6 +126,28 @@ def language_phrase(code: str) -> str:
     if code in ("", "auto"):
         return "the language the meeting is held in (the language of the transcript)"
     return LANGUAGE_NAMES.get(code, code)
+
+
+#: How the meeting language modes (``steno.language.MODES``) are described to the model.
+MODE_PHRASES = {"sv": "Swedish", "en": "English",
+                "auto": "Swedish and English (the language of each line)"}
+
+
+def meeting_language(session_dir: Path) -> str | None:
+    """The language mode of a meeting from its ``session.json`` timeline: ``sv`` or ``en`` when
+    it never changed, ``auto`` when it is automatic or changed during the meeting. ``None`` when
+    the session records none (an older session, or a legacy ``[asr] language``)."""
+    from steno.language import LanguageTimeline, mode_of
+
+    try:
+        data = json.loads((Path(session_dir) / "session.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or mode_of(data.get("language")) is None:
+        return None
+    timeline = LanguageTimeline.from_meta(data)
+    modes = {timeline.initial, *(m for _, m in timeline.changes)}
+    return next(iter(modes)) if len(modes) == 1 else "auto"
 
 
 def build_command(cfg: LlmConfig, prompt_file: Path) -> list[str]:
@@ -400,6 +427,8 @@ def meeting_context(
         lines.append(f"- Date: {date}")
     if title := _meeting_title(session_dir):
         lines.append(f"- Title: {title}")
+    if mode := meeting_language(session_dir):
+        lines.append(f"- Meeting language: {MODE_PHRASES[mode]}")
     speakers = list(dict.fromkeys(s.speaker for s in segments if s.speaker))
     if speakers:
         lines.append(f"- Speaker labels in the transcript: {', '.join(speakers)}")

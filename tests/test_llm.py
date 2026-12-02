@@ -413,5 +413,24 @@ def test_summary_and_todo_use_the_summary_model_and_send_the_meeting_context(tmp
     assert kw2["input"].startswith("Meeting context")
 
 
+def test_the_meeting_context_names_the_meeting_language_when_it_is_known(tmp_path):
+    session = make_session(tmp_path)
+    assert "Meeting language" not in llm.meeting_context(session, SEGMENTS, [])
+    meta = json.loads((session / "session.json").read_text(encoding="utf-8"))
+    for language, changes, line in (
+        ("en", [], "- Meeting language: English"),
+        ("sv", [], "- Meeting language: Swedish"),
+        ("sv", [{"t": 30.0, "language": "en"}], "- Meeting language: Swedish and English"),
+        ("auto", [], "- Meeting language: Swedish and English"),
+    ):
+        meta.update(language=language, language_changes=changes)
+        (session / "session.json").write_text(json.dumps(meta), encoding="utf-8")
+        assert line in llm.meeting_context(session, SEGMENTS, [])
+    # the output language of summary and to-do stays [llm] language
+    rec = Recorder("ok")
+    llm.summarize(session, LlmConfig(language="sv"), rec)
+    assert "Swedish" in rec.system_prompts[0] and "Meeting language" in rec.calls[0][1]["input"]
+
+
 def test_empty_summary_model_falls_back_to_the_main_model():
     assert llm.summary_config(LlmConfig(model="haiku", summary_model=" ")).model == "haiku"

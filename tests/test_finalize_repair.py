@@ -322,6 +322,43 @@ def test_repair_changes_nothing_else():
     assert out == lines and (rep.snapped, rep.merged) == (0, 0)
 
 
+# --------------------------------------------------------------------------- seams
+
+
+def test_a_full_stop_before_a_lower_case_word_is_dropped():
+    line = seg(A, 0.0, "That", "is", "a", "good", "plan.", "at", "all.")
+    out, rep = repair([line])
+    assert out[0].text == "That is a good plan at all."
+    assert [w.text for w in out[0].words][4] == "plan"
+    assert out[0].words[4].start == line.words[4].start  # only the text changes
+    assert rep.seams == 1
+
+
+def test_seam_periods_spare_abbreviations_numbers_ellipses_and_other_marks():
+    for tokens in (
+        ("Use", "e.g.", "alfa", "here."), ("Ask", "Dr.", "bravo", "now."),
+        ("Se", "t.ex.", "charlie", "nu."), ("Sprint", "3.", "delta", "starts."),
+        ("Well...", "echo", "then."), ("Is", "it", "bad?", "foxtrot", "maybe."),
+        ("Stop!", "golf", "now."), ("Hello.", "Hotel", "there."), ("Mr.", "india"),
+        ("Owned", "by", "J.", "juliet", "today."),
+    ):
+        out, rep = repair([seg(A, 0.0, *tokens)])
+        assert out[0].text == " ".join(tokens) and rep.seams == 0, tokens
+
+
+def test_seam_periods_leave_protected_lines_alone():
+    line = seg(A, 0.0, "That", "is", "good.", "at", "all.")
+    out, rep = repair([line], protected=[("mic", 0.0, 2.0)])
+    assert out[0].text == "That is good. at all." and rep.seams == 0
+
+
+def test_seam_period_after_a_merge_is_found_too():
+    # an unfinished sentence resumed in lower case joins the line; the stray stop is cleaned
+    first = seg(A, 0.0, "That", "is", "good.", "at", "all")
+    out, rep = repair([first, seg(A, first.t_end + 0.1, "really.")])
+    assert out[0].text == "That is good at all really." and rep.seams == 1
+
+
 # --------------------------------------------------------------------------- finalize
 
 
@@ -330,7 +367,8 @@ def test_finalize_records_the_counts_and_the_switch_turns_it_off(tmp_path):
     res = fz.finalize_session(session, Config(), ProfileStore(), deps=no_audio_deps())
     meta = json.loads((session / "final.json").read_text(encoding="utf-8"))
     assert res.repairs is not None
-    assert meta["line_repairs"] == {"snapped": res.repairs.snapped, "merged": res.repairs.merged}
+    assert meta["line_repairs"] == {
+        "snapped": res.repairs.snapped, "merged": res.repairs.merged, "seams": res.repairs.seams}
 
     off = replace(Config(), post=replace(Config().post, repair_lines=False))
     res = fz.finalize_session(session, off, ProfileStore(), deps=no_audio_deps())

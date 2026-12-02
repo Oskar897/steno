@@ -424,3 +424,54 @@ def test_a_failed_clean_up_before_summary_is_reported_not_raised(tmp_path):
     note = clean.ensure_clean(session, CFG, runner=Recorder("no json here"))
     assert note is not None and "clean-up failed" in note and "live" in note
     assert llm.load_transcript(session)[1] == "live"
+
+
+# --------------------------------------------------------------------------- meeting language
+
+
+def set_language(session, language, changes=()):
+    meta = json.loads((session / "session.json").read_text(encoding="utf-8"))
+    meta["language"] = language
+    meta["language_changes"] = [{"t": t, "language": m} for t, m in changes]
+    (session / "session.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
+def clean_prompt_of(session, cfg=CFG):
+    rec = Recorder(reply())
+    clean.clean_session(session, cfg, runner=rec, glossary=[])
+    return rec.system_prompts[0]
+
+
+def test_clean_up_tells_the_model_the_meeting_language(tmp_path):
+    session = make_session(tmp_path)
+    set_language(session, "en")
+    prompt = clean_prompt_of(session)
+    assert "The text is in English and" in prompt
+    assert "Swedish" not in prompt.split("Fix only these things")[0]
+    assert '"git hub" -> "GitHub"' in prompt and "djitthubb" not in prompt
+    assert "{" not in prompt.replace('{"', "").split("Answer with")[0]  # no open placeholder
+
+
+def test_clean_up_keeps_the_swedish_wording_for_swedish_meetings(tmp_path):
+    session = make_session(tmp_path)
+    set_language(session, "sv")
+    prompt = clean_prompt_of(session)
+    assert "The text is in Swedish and" in prompt
+    assert "the way they sound in Swedish" in prompt and '"djitthubb" -> "GitHub"' in prompt
+
+
+def test_a_mixed_or_automatic_meeting_is_described_per_line(tmp_path):
+    for language, changes in (("auto", ()), ("sv", [(60.0, "en")]), ("en", [(5.0, "sv")])):
+        session = make_session(tmp_path / f"{language}{len(changes)}")
+        set_language(session, language, changes)
+        prompt = clean_prompt_of(session)
+        assert "Swedish and English (the language of each line)" in prompt
+        assert "djitthubb" in prompt and "git hub" in prompt
+
+
+def test_clean_up_falls_back_to_the_configured_language(tmp_path):
+    session = make_session(tmp_path)  # no language in session.json
+    assert "The text is in Swedish and" in clean_prompt_of(session)
+    assert "The text is in English and" in clean_prompt_of(session, replace(CFG, language="en"))
+    de = clean_prompt_of(session, replace(CFG, language="de"))
+    assert "The text is in German and" in de and "djitthubb" not in de
