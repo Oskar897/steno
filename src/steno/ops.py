@@ -8,6 +8,7 @@ tested with synthetic embeddings.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,6 +33,8 @@ from steno.profiles import (
 from steno.speakers import Embedder, ProfileMatcher, l2_normalize
 from steno.vad import SileroVad, SpeechProbModel, SpeechSegmenter, VadParams
 from steno.windows import window_spans
+
+log = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16000
 NAME_MIN_SEGMENT_S = 2.0  # `steno name` only learns from segments at least this long
@@ -452,8 +455,9 @@ def regenerate_markdown_files(session_dir: Path) -> None:
             transcript.atomic_write_text(
                 session_dir / cl.CLEAN_MARKDOWN_NAME,
                 "".join(transcript.format_line(s) + "\n\n" for s in cleaned))
-    except PermissionError:
-        pass
+    except PermissionError as exc:  # a file is open in another program: the next run rewrites it
+        log.warning("Could not rewrite the final transcript files of %s (%s)",
+                    session_dir.name, exc)
 
 
 # --------------------------------------------------------------------------- refine

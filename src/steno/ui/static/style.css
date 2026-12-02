@@ -736,6 +736,17 @@ dialog::backdrop { background: rgba(5, 12, 20, 0.6); animation: fade-in 0.2s eas
   .avatar { display: none; }
   .seg .avatar { display: none; }
   .pc-name { max-width: 110px; }
+  /* the pinned head stays small (about 130 px): title and date, one row of icon-only actions that
+     scrolls sideways if it must (the tooltip names each one), the people on one line */
+  .meeting { --pad: 14px; }
+  .mstick { padding-bottom: 8px; }
+  .mtitle { font-size: 17px; line-height: 1.25; }
+  .mmeta { margin-top: 1px; gap: 0 6px; font-size: 12px; }
+  .mbar { flex-wrap: nowrap; overflow-x: auto; gap: 4px; margin: 6px -2px 0; padding: 2px; scrollbar-width: none; }
+  .mbar::-webkit-scrollbar { display: none; }
+  .act { flex: none; width: 34px; padding: 0; justify-content: center; }
+  .act .lbl { display: none; }
+  .mpeople { margin-top: 6px; }
   .md { padding-left: 14px; }
   .jobchip span { display: none; }
   .jobchip { padding: 0 8px; }

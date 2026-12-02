@@ -247,7 +247,8 @@ def restore_mini_place() -> bool:
     try:
         data = json.loads(_mini_place_file().read_text(encoding="utf-8"))
         x, y = int(data["x"]), int(data["y"])
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log.debug("No saved place for the mini strip (%s: %s)", type(exc).__name__, exc)
         return False
     if not hwnd:
         return False
@@ -426,7 +427,8 @@ def system_dark() -> bool:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
                             r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
             return winreg.QueryValueEx(k, "AppsUseLightTheme")[0] == 0
-    except OSError:
+    except OSError as exc:
+        log.debug("Could not read the Windows theme setting (%s); assuming dark", exc)
         return True
 
 
@@ -567,8 +569,8 @@ def run_app(cfg: Config, *, debug: bool = False) -> int:
         width = min(width, int(sw * 0.85))
         height = min(height, int(sh * 0.85))
         x, y = max(0, (sw - width) // 2), max(0, (sh - 48 - height) // 2)
-    except Exception:
-        pass
+    except Exception as exc:  # no screen information: the window keeps its default place
+        log.warning("Could not centre the window (%s: %s)", type(exc).__name__, exc)
     custom = sys.platform == "win32"
     # A blank page first: the WebView2 setting for page-drawn title bars applies from the next
     # navigation, so the real page is loaded once it is set (see on_loaded).
@@ -643,8 +645,8 @@ def run_app(cfg: Config, *, debug: bool = False) -> int:
     def on_main_closed() -> None:
         try:
             mini.destroy()
-        except Exception:
-            pass
+        except Exception as exc:  # the strip may be gone already when the main window closes
+            log.debug("Could not close the mini strip (%s: %s)", type(exc).__name__, exc)
 
     window.events.closed += on_main_closed
     threading.Thread(target=watch_mini, args=(mini, app.recorder, server.stopping),

@@ -27,6 +27,23 @@ log = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16000
 
+#: Hugging Face commit of every model the defaults use (the ``main`` of 2026-12). A model that
+#: is downloaded is fetched at exactly this commit, and ``huggingface_hub`` checks size and
+#: hash of each file against it. A model id that is not listed (your own choice) follows
+#: ``main``; so does a model that is already on disk under ``<models dir>/org_name``.
+#: To move to a newer model: change the commit here after looking at what changed.
+PINNED_REVISIONS: dict[str, str] = {
+    "KBLab/kb-whisper-small": "3564d61a42fc210ceaa55a22a96dd64478959c78",
+    "KBLab/kb-whisper-medium": "0abe10b9d7f75d0902656e5c06c5c4d549604dc5",
+    "Systran/faster-whisper-small": "536b0662742c02347bc0e980a01041f333bce120",
+    "Systran/faster-whisper-medium": "08e178d48790749d25932bbc082711ddcfdfbc4f",
+}
+
+
+def pinned_revision(model_id: str) -> str | None:
+    """The pinned Hugging Face commit of a downloadable model id, else None."""
+    return PINNED_REVISIONS.get(model_id)
+
 
 @dataclass(frozen=True)
 class AsrResult:
@@ -104,8 +121,10 @@ class WhisperTranscriber:
         from faster_whisper import BatchedInferencePipeline, WhisperModel
 
         log.info("Loading ASR model %s", self._model_id)
+        source = resolve_model(self._model_id)
         self._model = WhisperModel(
-            resolve_model(self._model_id),
+            source,
+            revision=pinned_revision(self._model_id) if source == self._model_id else None,
             device="cpu",
             compute_type=self._compute_type,
             cpu_threads=self._cpu_threads,

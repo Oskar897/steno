@@ -12,7 +12,7 @@ meeting recorded there gets a readable folder inside it::
         .steno-meeting.json   # {"session": "<id>", "title": "..."}, hidden on Windows
         agenda.md             # the user's own files are never touched
         transcript.md         # best text so far; rewritten while recording
-        summary.md, todo.md   # only after you asked for them
+        summary.md, todo.md   # only after you asked for them; a file you edited is kept
 
 A folder belongs to one subfolder of one project only. A subfolder whose folder is missing
 (drive offline, moved) is kept: recordings then fall back to Steno's storage, and "Save
@@ -52,6 +52,7 @@ STENO_DIRNAME = "Steno"
 MEETING_FILE = ".steno-meeting.json"
 LINK_NAME = "meeting.json"  # in the session dir
 ARCHIVED_NAME = "archived.json"  # in the session dir: hidden in the app
+SYNCED_NAME = "synced.json"  # in the session dir: hashes of summary.md/todo.md in the folder
 REGISTRY_NAME = "projects.json"
 DEFAULT_TITLE = "Meeting"
 MAX_TITLE = 80
@@ -519,6 +520,15 @@ def _remove_if_ours(path: Path, text: str) -> None:
         if path.is_file() and path.read_text(encoding="utf-8") == text:
             path.unlink()
     except OSError:
+        log.debug("Could not remove %s", path, exc_info=True)
+
+
+def _remove_if_sha(path: Path, sha: str) -> None:
+    """Delete a file while its text still hashes to what Steno wrote."""
+    try:
+        if path.is_file() and _text_sha(path.read_text(encoding="utf-8")) == sha:
+            path.unlink()
+    except (OSError, ValueError):
         log.debug("Could not remove %s", path, exc_info=True)
 
 
@@ -1023,13 +1033,17 @@ def _remove_steno_files(session_dir: Path | None, folder: Path) -> None:
     """Take Steno's files out of a meeting folder; the folder goes only if it is empty then.
 
     Removed: the marker, Steno's own ``.gitignore``, ``transcript.md`` and ``summary.md`` /
-    ``todo.md`` while they are identical to the session's copy. Everything else (the user's
-    agenda and notes, a hand-edited summary) stays, and so does the folder that holds it."""
+    ``todo.md`` while they are identical to the session's copy, and the ``(Steno <date>)``
+    copies while unchanged. Everything else (the user's agenda and notes, a hand-edited
+    summary) stays, and so does the folder that holds it."""
     (folder / "transcript.md").unlink(missing_ok=True)
     for name in COPIED:
         mine = session_dir / name if session_dir is not None else None
         if mine is not None and mine.is_file():
             _remove_if_ours(folder / name, mine.read_text(encoding="utf-8"))
+        if session_dir is not None:  # Steno's versions kept next to a file of the user's
+            for a in _read_synced(session_dir).get(name, {}).get("asides", []):
+                _remove_if_sha(folder / str(a.get("name", "")), str(a.get("sha", "")))
     _remove_if_ours(folder / ".gitignore", _MEETING_GITIGNORE)
     marker = folder / MEETING_FILE
     if marker.exists():
@@ -1198,14 +1212,88 @@ def _write_synced(path: Path, text: str) -> bool:
                 delay *= 2
     try:
         path.with_name(path.name + ".tmp").unlink(missing_ok=True)  # best effort: not left behind
-    except OSError:
-        pass
+    except OSError as exc:
+        log.debug("Could not remove %s (%s)", path.with_name(path.name + ".tmp"), exc)
     log.debug("%s is locked by another program, skipped this round", path)
     return False
 
 
-def sync(session_dir: Path, *, recording: bool = False, docs: bool = True) -> Path | None:
-    """Write the readable files of a session into its meeting folder (if it has one)."""
+def _text_sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _read_synced(session_dir: Path) -> dict:
+    data = _read_json(Path(session_dir) / SYNCED_NAME)
+    return data if isinstance(data, dict) else {}
+
+
+def _aside_path(folder: Path, name: str, when: datetime) -> Path:
+    """``summary (Steno 2026-12-03 14-05).md`` next to ``summary.md`` (never an existing file)."""
+    stem, dot, ext = name.rpartition(".")
+    stamp = f"{when:%Y-%m-%d %H-%M}"
+    path = folder / f"{stem} (Steno {stamp}){dot}{ext}"
+    n = 2
+    while path.exists():
+        path = folder / f"{stem} (Steno {stamp} {n}){dot}{ext}"
+        n += 1
+    return path
+
+
+def _sync_doc(session_dir: Path, folder: Path, name: str, record: dict, aside: bool,
+              when: datetime) -> str | None:
+    """Copy one of Steno's documents into the meeting folder without losing the user's text.
+
+    ``record[name]`` holds the hash of what Steno last wrote there. The folder's file is
+    replaced only while it still has exactly that text (or is missing). A file that differs
+    is the user's (edited, or created before Steno wrote one): it stays, and Steno's version
+    goes next to it as ``name (Steno <date time>).ext``, once per new version and only when
+    ``aside`` is set. Returns a sentence for the user when something was kept, else None.
+    """
+    src = session_dir / name
+    if not src.is_file():
+        return None
+    text = src.read_text(encoding="utf-8")
+    sha = _text_sha(text)
+    dst = folder / name
+    entry = record.setdefault(name, {})
+    if dst.exists():
+        try:
+            current = _text_sha(dst.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            log.warning("Could not read %s; left alone", dst, exc_info=True)
+            return None
+        if current == sha:
+            entry["written"] = sha  # already the same text
+            return None
+        if current != entry.get("written"):  # the user's own text: never replaced
+            return _keep_users(folder, name, text, sha, entry, aside, when,
+                               edited="written" in entry)
+    if _write_synced(dst, text):
+        entry["written"] = sha
+    return None
+
+
+def _keep_users(folder: Path, name: str, text: str, sha: str, entry: dict, aside: bool,
+                when: datetime, *, edited: bool) -> str | None:
+    if not aside or entry.get("aside_sha") == sha:
+        return None  # not a run that made this version, or its copy was written already
+    path = _aside_path(folder, name, when)
+    if not _write_synced(path, text):
+        return None
+    entry["aside_sha"] = sha
+    entry.setdefault("asides", []).append({"name": path.name, "sha": sha})
+    why = "has your changes" if edited else "was there already"
+    return (f"{name} in the meeting folder {why}, so it was kept; "
+            f"Steno's new version is saved as {path.name}")
+
+
+def sync(session_dir: Path, *, recording: bool = False, docs: bool = True,
+         aside: bool = False, notes: list[str] | None = None) -> Path | None:
+    """Write the readable files of a session into its meeting folder (if it has one).
+
+    ``summary.md``/``todo.md`` never replace a file the user edited (see ``_sync_doc``);
+    with ``aside`` Steno's new version is saved next to it and a sentence about it is added
+    to ``notes``."""
     session_dir = Path(session_dir)
     folder = meeting_folder(session_dir)
     if folder is None:
@@ -1215,10 +1303,16 @@ def sync(session_dir: Path, *, recording: bool = False, docs: bool = True) -> Pa
         _write_synced(folder / "transcript.md",
                       render_transcript(session_dir, title, recording=recording))
         if docs:
-            for name in COPIED:
-                src = session_dir / name
-                if src.is_file():
-                    _write_synced(folder / name, src.read_text(encoding="utf-8"))
+            with _lock:  # one writer of the record at a time
+                record = _read_synced(session_dir)
+                when = datetime.now()
+                for name in COPIED:
+                    note = _sync_doc(session_dir, folder, name, record, aside, when)
+                    if note and notes is not None:
+                        notes.append(note)
+                if record != _read_synced(session_dir):
+                    atomic_write_text(session_dir / SYNCED_NAME,
+                                      json.dumps(record, indent=2) + "\n")
     except OSError:
         log.exception("Could not write the meeting folder %s", folder)
     return folder

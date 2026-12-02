@@ -80,13 +80,57 @@ def test_other_json_failures_show_the_result_text_not_the_json():
     assert "The model is busy, try later" in text and "{" not in text and "exit 1" in text
 
 
-def test_long_failure_text_is_cut():
+def test_long_failure_text_is_cut_for_the_user_but_kept_whole_in_the_error_and_log(caplog):
+    reason = "The model said: " + "very long reason " * 200 + "THE END"
+
     def run(cmd, **kw):
-        return subprocess.CompletedProcess(cmd, 1, "", "x" * 1000)
+        return subprocess.CompletedProcess(cmd, 1, "", reason)
+
+    with caplog.at_level("WARNING", logger="steno.llm"), pytest.raises(llm.LlmError) as exc:
+        llm.run_claude("s", "t", CFG, run)
+    shown = str(exc.value)
+    assert shown.startswith("the Claude CLI failed (exit 1): The model said: very long reason")
+    assert shown.endswith("...") and "THE END" not in shown
+    assert len(shown) < len("the Claude CLI failed (exit 1): ") + llm.MAX_DETAIL + 10
+    assert "THE END" in exc.value.detail and "THE END" in caplog.text
+
+
+def test_a_multi_line_failure_shows_its_first_lines_not_just_the_last():
+    stderr = ("\n\x1b[31mError: request rejected\x1b[0m\n\n"
+              "    at Object.<anonymous> (cli.js:10:5)\n"
+              "The prompt is too long for this model (213000 > 200000 tokens)\n"
+              "    at process.processTicksAndRejections (node:internal/process:1:1)\n")
+
+    def run(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 1, "", stderr)
 
     with pytest.raises(llm.LlmError) as exc:
         llm.run_claude("s", "t", CFG, run)
-    assert len(str(exc.value)) < 400
+    assert str(exc.value) == (
+        "the Claude CLI failed (exit 1): Error: request rejected "
+        "The prompt is too long for this model (213000 > 200000 tokens)")
+    assert "at Object" in exc.value.detail  # nothing is dropped from the full text
+
+
+def test_json_blobs_are_reduced_to_their_message():
+    api = ('API Error: 400 {"type":"error","error":{"type":"invalid_request_error",'
+           '"message":"messages: text content blocks must be non-empty"}}')
+    err = llm.classify_failure(cli_json(api))
+    assert str(err) == ("the Claude CLI failed: API Error: 400 "
+                        "messages: text content blocks must be non-empty")
+    assert "{" not in str(err)
+    plain = llm.classify_failure('{"type":"result","is_error":true,"result":"Model overloaded"}')
+    assert str(plain) == "the Claude CLI failed: Model overloaded"
+    unknown = llm.classify_failure('{"foo": 1}')  # nothing to extract: left as it was
+    assert '"foo"' in str(unknown)
+    assert llm.unwrap_json("no json here {not json}") == "no json here {not json}"
+
+
+def test_known_causes_stay_friendly_and_keep_the_detail():
+    err = llm.classify_failure(cli_json(OAUTH))
+    assert isinstance(err, llm.LlmAuthError) and str(err) == llm.AUTH_MESSAGE
+    assert "OAuth session expired" in err.detail
+    assert llm.LlmError("plain").detail == "plain"
 
 
 # --------------------------------------------------------------------------- finding the CLI

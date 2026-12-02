@@ -60,7 +60,14 @@ Runner = Callable[..., subprocess.CompletedProcess]
 
 
 class LlmError(RuntimeError):
-    """The Claude CLI is missing, failed, or answered with something unusable."""
+    """The Claude CLI is missing, failed, or answered with something unusable.
+
+    ``str(error)`` is the text for the user (cut to ``MAX_DETAIL`` characters); ``detail`` is
+    the whole reason the CLI gave, for the log and for support."""
+
+    def __init__(self, message: str = "", *, detail: str | None = None):
+        super().__init__(message)
+        self.detail = message if detail is None else detail
 
 
 class LlmAuthError(LlmError):
@@ -74,7 +81,7 @@ class LlmLimitError(LlmError):
 AUTH_MESSAGE = "Not logged in to Claude: log in to use AI features."
 LIMIT_MESSAGE = "Claude usage limit or credit balance reached: try again later."
 INSTALL_URL = "https://docs.claude.com/en/docs/claude-code/setup"
-MAX_DETAIL = 300
+MAX_DETAIL = 1000  # characters of a CLI failure reason shown to the user; the log has all of it
 
 _AUTH_RE = re.compile(
     r"failed to authenticate|oauth|not logged in|not authenticated|/login|invalid api key"
@@ -85,14 +92,77 @@ _LIMIT_RE = re.compile(
     r"credit balance|usage limit|limit reached|out of (?:extra )?usage|quota", re.IGNORECASE)
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_STACK_FRAME_RE = re.compile(r"^\s*at\s+\S+.*[(:]")  # "    at Object.<anonymous> (file.js:1:2)"
+_MESSAGE_KEYS = ("result", "message", "error", "detail", "reason")
+
+
+def _message_in(data: Any) -> str | None:
+    """The human text inside a JSON error object (``result``, ``error.message``, ...)."""
+    if isinstance(data, str):
+        return data.strip() or None
+    if isinstance(data, dict):
+        for key in _MESSAGE_KEYS:
+            found = _message_in(data.get(key))
+            if found:
+                return found
+    return None
+
+
+def unwrap_json(text: str) -> str:
+    """``text`` with a JSON blob in it replaced by the message the blob carries.
+
+    The CLI's failure output is a JSON object whose ``result`` is the reason, and an API
+    error is often ``API Error: 400 {"type":"error","error":{"message":"..."}}``. Text
+    without JSON, or JSON without a message, is returned as it was.
+    """
+    text = text or ""
+    for _ in range(3):  # a result can itself hold JSON
+        start = text.find("{")
+        while start >= 0:
+            try:
+                data, end = json.JSONDecoder().raw_decode(text, start)
+            except ValueError:
+                start = text.find("{", start + 1)
+                continue
+            message = _message_in(data) if isinstance(data, dict) else None
+            if message:
+                text = (text[:start].rstrip() + " " + message + " " + text[end:].lstrip()).strip()
+                break
+            start = text.find("{", end)
+        else:
+            return text
+    return text
+
+
+def readable_detail(text: str, limit: int = MAX_DETAIL) -> str:
+    """The first meaningful lines of a failure text, up to ``limit`` characters.
+
+    JSON is reduced to its message, colour codes, blank lines and stack frames are dropped, and
+    the lines are joined with spaces. A text that is cut ends with an ellipsis."""
+    text = _ANSI_RE.sub("", unwrap_json(text or ""))
+    lines = [" ".join(raw.split()) for raw in text.splitlines()]
+    lines = [x for x in lines if any(c.isalnum() for c in x) and not _STACK_FRAME_RE.match(x)]
+    out = " ".join(lines) or "no output"
+    if len(out) <= limit:
+        return out
+    cut = out[:limit].rsplit(" ", 1)[0] if " " in out[:limit] else out[:limit]
+    return cut.rstrip(" ,.;:-") + "..."
+
+
 def classify_failure(detail: str, prefix: str = "the Claude CLI failed") -> LlmError:
-    """The error to raise for a failure message of the CLI (friendly text for known causes)."""
-    detail = " ".join((detail or "").split()) or "no output"
-    if _AUTH_RE.search(detail):
-        return LlmAuthError(AUTH_MESSAGE)
-    if _LIMIT_RE.search(detail):
-        return LlmLimitError(LIMIT_MESSAGE)
-    return LlmError(f"{prefix}: {detail[:MAX_DETAIL]}")
+    """The error to raise for a failure message of the CLI (friendly text for known causes).
+
+    The whole reason goes to the log and to ``error.detail``; the message itself is cut to the
+    first meaningful lines (``MAX_DETAIL`` characters)."""
+    full = unwrap_json(_ANSI_RE.sub("", (detail or "").strip())) or "no output"
+    log.warning("%s: %s", prefix, full)
+    flat = " ".join(full.split())
+    if _AUTH_RE.search(flat):
+        return LlmAuthError(AUTH_MESSAGE, detail=full)
+    if _LIMIT_RE.search(flat):
+        return LlmLimitError(LIMIT_MESSAGE, detail=full)
+    return LlmError(f"{prefix}: {readable_detail(full)}", detail=f"{prefix}: {full}")
 
 
 def _json_of(text: str) -> dict[str, Any] | None:
@@ -208,8 +278,7 @@ def run_claude(
         # The real reason is the JSON's `result` on stdout; stderr is often empty.
         reason = data.get("result") if data is not None else None
         if not isinstance(reason, str) or not reason.strip():
-            lines = (proc.stderr or "").strip().splitlines() or out.splitlines()
-            reason = lines[-1] if lines else "no output"
+            reason = (proc.stderr or "").strip() or out or "no output"
         raise classify_failure(reason, f"the Claude CLI failed (exit {proc.returncode})")
     if data is None:
         return out  # plain text: older CLI or a different output format
@@ -294,7 +363,8 @@ def probe_status(cfg: LlmConfig, runner: Runner | None = None) -> ClaudeStatus:
     text = " ".join(((proc.stderr or "") + " " + (proc.stdout or "")).split())
     if _AUTH_RE.search(text):
         return ClaudeStatus("logged_out")
-    return ClaudeStatus("error", detail=text[:MAX_DETAIL] or f"exit {proc.returncode}")
+    detail = readable_detail(text) if text else f"exit {proc.returncode}"
+    return ClaudeStatus("error", detail=detail)
 
 
 class StatusCache:
@@ -315,7 +385,7 @@ class StatusCache:
                     value = self._probe()
                 except Exception as exc:  # a status check must never break the page
                     log.warning("Claude status check failed: %s", exc)
-                    value = ClaudeStatus("error", detail=str(exc)[:MAX_DETAIL])
+                    value = ClaudeStatus("error", detail=readable_detail(str(exc)))
                 self._value, self._at = value, self._clock()
             return value
 
@@ -409,7 +479,8 @@ def _meeting_title(session_dir: Path) -> str | None:
         from steno import projects
 
         title = projects.meeting_title(Path(session_dir))
-    except Exception:  # noqa: BLE001 - the title is a hint only, never a reason to fail
+    except Exception as exc:  # noqa: BLE001 - the title is a hint only, never a reason to fail
+        log.debug("Could not read the meeting title of %s: %s", session_dir, exc)
         return None
     return None if title == projects.DEFAULT_TITLE else title
 

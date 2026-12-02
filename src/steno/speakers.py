@@ -47,6 +47,7 @@ import numpy as np
 
 from steno import participants, paths, profile_updates
 from steno.config import ProfilesConfig, SpeakersConfig
+from steno.integrity import IntegrityError, verify_sha256
 from steno.labels import PROFILE_PREFIX, UNKNOWN_ID, UNKNOWN_NAME, SessionLabels
 from steno.participants import Participants
 from steno.profiles import Profile, ProfileStore, SessionEmbeddings, SessionWindows
@@ -66,6 +67,13 @@ SAMPLE_RATE = 16000
 MODEL_URL_BASE = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/"
 )
+# Pinned SHA-256 of model files, checked before a download is put in place. Only hashes that
+# were verified against a known-good local file are listed; other models install with a
+# logged warning (fill in with `python -m steno.integrity <file>`).
+MODEL_SHA256: dict[str, str] = {
+    "wespeaker_en_voxceleb_resnet34_LM.onnx":
+        "e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012",
+}
 TOP_K = 3
 POOL_MIN_WINDOWS = 6  # accepted windows a person needs before they vouch for a cluster
 INHERIT_CONF = 0.0
@@ -107,7 +115,11 @@ def model_path(model: str) -> Path:
 
 
 def download_model(model: str, dest: Path | None = None) -> Path:
-    """Fetch ``model`` from the sherpa-onnx release into the models dir (once)."""
+    """Fetch ``model`` from the sherpa-onnx release into the models dir (once).
+
+    The file is checked against its pinned SHA-256 (``MODEL_SHA256``) before it is put in
+    place; a mismatch deletes the download and raises ``SpeakerError``.
+    """
     dest = dest or model_path(model)
     if dest.is_file() and dest.stat().st_size > 0:
         return dest
@@ -123,7 +135,11 @@ def download_model(model: str, dest: Path | None = None) -> Path:
                 done += len(chunk)
         if expected and done != expected:
             raise SpeakerError(f"incomplete download ({done} of {expected} bytes)")
+        verify_sha256(tmp, MODEL_SHA256.get(model), f"speaker model '{model}'")
         os.replace(tmp, dest)
+    except IntegrityError as exc:
+        tmp.unlink(missing_ok=True)
+        raise SpeakerError(str(exc)) from exc
     except (urllib.error.URLError, OSError, SpeakerError) as exc:
         tmp.unlink(missing_ok=True)
         raise SpeakerError(

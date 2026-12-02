@@ -148,11 +148,12 @@ def _default_input_index(p, pyaudio) -> int | None:
         idx = wasapi["defaultInputDevice"]
         if idx >= 0:
             return idx
-    except Exception:
-        pass
+    except Exception as exc:  # no WASAPI host API (or no default device in it): try the next way
+        log.debug("No WASAPI default input device (%s: %s)", type(exc).__name__, exc)
     try:
         return p.get_default_input_device_info()["index"]
-    except Exception:
+    except Exception as exc:
+        log.warning("Could not find a default input device (%s: %s)", type(exc).__name__, exc)
         return None
 
 

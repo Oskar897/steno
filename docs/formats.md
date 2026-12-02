@@ -50,6 +50,12 @@ Voice profiles live next to the sessions, also encrypted:
 A session filed under a project (desktop app) also has `meeting.json`: `{"folder", "title"}`
 when it has a meeting folder on disk, or `{"title", "project": "<project id>"}` when it is kept
 in Steno only. A session that belongs to no (registered) project is in the Inbox.
+A session with a meeting folder also has `synced.json`: per copied document (`summary.md`,
+`todo.md`) `{"written": "<sha256 of the text Steno last wrote into the meeting folder>",
+"aside_sha"?: "<sha256 of the version last saved next to the user's file>", "asides"?: [{"name", "sha"}]}`.
+It tells a file Steno wrote from one the user edited: the latter is never replaced, and Steno's new
+version is saved next to it as `summary (Steno YYYY-MM-DD HH-MM).md` (see `docs/app.md`). Hashes and
+file names only.
 An archived meeting has `archived.json` (`{"archived_at"}`) in its session dir: the app hides
 it from lists and counts; nothing else changes.
 
@@ -63,7 +69,8 @@ it from lists and counts; nothing else changes.
     .gitignore                        # "*", only inside a git repo: meeting text is never committed
     .steno-meeting.json               # {"session": "<session_id>", "title": "...", "own_folder"?}; hidden on Windows
     transcript.md                     # best text (clean > final > refined live), rewritten while recording
-    summary.md, todo.md               # copies, when made
+    summary.md, todo.md               # copies, when made; a file you edited is kept
+    summary (Steno <date time>).md    # Steno's newer version when summary.md was edited (same for todo)
 ```
 
 A project is a label: `id` (12 hex characters), `name`, optionally a linked folder (`path`)

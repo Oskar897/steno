@@ -33,6 +33,7 @@ from pathlib import Path, PurePosixPath
 import numpy as np
 
 from steno import paths
+from steno.integrity import IntegrityError, verify_sha256
 
 log = logging.getLogger(__name__)
 
@@ -50,6 +51,10 @@ SEG_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/"
     "sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
 )
+#: Pinned SHA-256 of the release archive. None until it is filled in: the check is then
+#: skipped with a warning in the log. Fill it in with ``python -m steno.integrity <archive>``
+#: after downloading the archive from SEG_URL once by hand (GitHub gives no digest for it).
+SEG_SHA256: str | None = None
 SEG_DIRNAME = "sherpa-onnx-pyannote-segmentation-3-0"
 SEG_FILES = {"model.onnx", "model.int8.onnx", "LICENSE", "README.md"}
 
@@ -176,6 +181,7 @@ def ensure_model(dest_dir: Path | None = None) -> Path:
             req = urllib.request.Request(SEG_URL, headers={"User-Agent": "steno/1.0"})
             with urllib.request.urlopen(req, timeout=120) as resp:  # noqa: S310
                 archive.write_bytes(resp.read())
+            verify_sha256(archive, SEG_SHA256, "the segmentation model archive")
             with tarfile.open(archive, "r:bz2") as tar:
                 for member in tar:
                     name = PurePosixPath(member.name).name
@@ -188,6 +194,8 @@ def ensure_model(dest_dir: Path | None = None) -> Path:
                     with part.open("wb") as fh:
                         shutil.copyfileobj(src, fh)
                     os.replace(part, dest / name)
+    except IntegrityError as exc:
+        raise SegmentationError(str(exc)) from exc
     except (OSError, tarfile.TarError) as exc:
         raise SegmentationError(
             f"Could not download the segmentation model ({exc}). Place model.onnx from "

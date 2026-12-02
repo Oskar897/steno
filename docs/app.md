@@ -269,6 +269,12 @@ Every AI feature goes through the Claude Code CLI (`llm.run_claude`), so the app
   the raw output: auth -> "Not logged in to Claude: log in to use AI features.", credit balance /
   usage limit -> `LlmLimitError` with a short message. `clean` stops at the first auth error instead
   of trying every chunk.
+- Other failures keep their reason: `classify_failure` writes the whole text to the log (WARNING) and
+  keeps it in `LlmError.detail`; `str(error)`, which the job's `error` and the toast show, holds the
+  first meaningful lines up to `llm.MAX_DETAIL` (1000) characters (`readable_detail`: blank lines, colour
+  codes and stack frames dropped, cut with "..."). A JSON blob in the text (the CLI's `{"result": ...}`
+  or `API Error: 400 {"error": {"message": ...}}`) is replaced by its message (`unwrap_json`).
+  `ClaudeStatus.detail` uses the same cut.
 - Login: `POST /api/llm/login` starts `claude auth login` with `CREATE_NEW_CONSOLE` (a visible window,
   not the hidden flags of normal calls); the user finishes the OAuth flow in the browser. One at a
   time. When that console exits the cache is invalidated and `llm` is sent. The page also polls
@@ -280,6 +286,35 @@ Every AI feature goes through the Claude Code CLI (`llm.run_claude`), so the app
   again). Settings has a "Claude" section with the same status and button. Summary, To-do and Clean up
   stay visible while AI is off, dimmed with a tooltip; a click shows the same menu instead of
   starting a job. A job error for a missing login shows the friendly message as it is.
+
+## Summary and to-do files in a meeting folder
+
+`summary.md` / `todo.md` are written to the session dir by the job; `projects.sync` then copies them
+into the meeting folder (`_sync_doc`). The session dir's `synced.json` keeps, per file, the SHA-256 of
+the text Steno last wrote there (`written`). The folder's file is replaced only while it still has that
+text (or is missing). A file that differs is the user's (edited after the recording, or made before Steno
+wrote one: no hash on record): it stays untouched and Steno's new version goes next to it as
+`summary (Steno 2026-12-03 14-05).md` (a ` 2` is added inside the brackets if that name exists). That
+happens only for a summary/to-do job (`DOC_JOBS`: `sync(aside=True)`), once per new version
+(`aside_sha`), never for a rename, move or finalize. The job's `message` then ends with "summary.md in the
+meeting folder has your changes, so it was kept; Steno's new version is saved as ..."; the toast uses the
+warning look and stays 9 s. `synced.json` holds hashes and file names only. Deleting or moving the meeting
+to the inbox removes Steno's `(Steno ...)` copies while they are unchanged, never the user's file.
+
+## Model downloads
+
+Every download is checked; nothing is downloaded outside this list.
+
+| Model | Source | Check |
+|---|---|---|
+| Speaker embeddings (`[speakers] model`) | sherpa-onnx release (`speakers.download_model`) | pinned SHA-256 per file in `speakers.MODEL_SHA256` (only hashes verified against a known-good file; the default CAM++ model is not pinned yet); checked on the `.part` file before it is renamed; a mismatch deletes it and raises `SpeakerError`. A model that is not listed (NeMo models, your own file) installs with a warning in the log |
+| pyannote segmentation 3.0 | sherpa-onnx release archive (`segmentation.ensure_model`) | `segmentation.SEG_SHA256` is checked before the archive is unpacked; `None` for now (GitHub gives no digest for it): download it once by hand and run `python -m steno.integrity <file>` to get the value to pin |
+| Whisper models (ASR) | Hugging Face through faster-whisper | `huggingface_hub` checks size and hash of each file against the commit; the commit is pinned in `asr.PINNED_REVISIONS` for the models the defaults use and passed as `revision=` (a model id that is not listed, or a model already on disk under `<models dir>/org_name`, is used as before). Moving to newer weights means changing the commit there. A cache that was filled from another commit is fetched again once |
+| Silero VAD | ships inside faster-whisper | not downloaded |
+
+The helper is `steno.integrity` (`sha256_file`, `verify_sha256`, `IntegrityError`). Files that are
+already in the models dir are not hashed again at every start. `scripts/benchmark_asr.py` (a dev tool)
+still fetches models unpinned.
 
 ## Automatic title
 
@@ -441,6 +476,11 @@ something; steps without a visible control are plain cards.
   (`canReassign`). Chips that do not fit are folded into a
   "+N" chip (one line when the row is narrower than 520 px, else two) that expands to all and then
   reads "Less"; measured by a `ResizeObserver` on the row.
+  The pinned head (`.mstick`: title, date, actions, people) is compact in a narrow main panel
+  (`@container main (max-width: 480px)`): about 130 px at a 420 px window instead of about 190 px
+  (two rows of actions). The actions stay visible as one row of icon-only buttons (`.act .lbl` is
+  hidden, the label is the `aria-label`, the tooltip says what the button does) that scrolls sideways
+  if more of them are added; smaller title, paddings and gaps; the chips are one line with "+N".
   The row has two parts: `.mp-chips` (the folding chips) and `.mp-fixed` (never folded). Beyond
   the speakers it shows the people chosen for the meeting (`participants` in the session
   payload) who have not spoken as dimmed chips with 0 lines and a small x that takes them out
@@ -490,12 +530,17 @@ something; steps without a visible control are plain cards.
 - Swedish UI language; Mac/Linux; installer and first-run setup; global hotkey.
 - Noticing a project folder moved outside the app.
 - Moving a meeting recorded into an existing folder moves the whole folder, the user's files too.
-- `summary.md`/`todo.md` the user writes into a meeting folder after the recording are replaced by
-  the next summary/to-do run.
+- A meeting folder's `summary.md`/`todo.md` that Steno wrote before this was added (no hash on record)
+  and that differ from the session's copy count as the user's: the next summary/to-do run keeps them and
+  puts a `(Steno ...)` copy next to them once. Delete the old file to get Steno's version in its place.
+- The UI shows Steno's version of the summary/to-do (the session's copy), not the user's file in the
+  meeting folder.
+- No SHA-256 is pinned for the segmentation archive yet (`segmentation.SEG_SHA256`, see Model
+  downloads); an already downloaded model file is never re-checked.
 
 ## Testing
 
 `tests/test_ui.py` (server, API, recorder with a fake engine, participants API), `tests/test_reassign.py` (the correction layer, `reassign` API for live and final transcripts, offered voices, releasing a wrong match in the tracker), `tests/test_participants.py`, `tests/test_guests.py` (guests: live assignment, pending voices, API) and `tests/test_speakers.py` (participant list in live matching, finalize), `tests/test_projects.py` (meeting folders, moves between subfolders/projects/inbox, `folder_to_open`),
-`tests/test_settings.py` (also `onboarded`), `tests/test_shortcuts.py`, `tests/test_ai_status.py` (Claude status, login, readable CLI errors, automatic title). For a manual run against an empty data
+`tests/test_doc_sync.py` (summary/to-do files the user edited), `tests/test_downloads.py` (checksums, pinned revisions), `tests/test_silent_excepts.py`, `tests/test_settings.py` (also `onboarded`), `tests/test_shortcuts.py`, `tests/test_ai_status.py` (Claude status, login, readable CLI errors, automatic title). For a manual run against an empty data
 dir: set `STENO_DATA_DIR` to a temp folder (link its `models/` to the real models folder) and
 start `steno ui --no-browser` or `steno app`.

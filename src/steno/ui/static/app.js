@@ -2192,7 +2192,7 @@ function saveVisible(info) {
 }
 function saveButton(info) {
   const tip = "Save this meeting into a folder on your computer: a subfolder of a project, or a folder you choose";
-  const b = h("button", { class: "act", type: "button", title: tip }, icon("move"), h("span", { text: "Save to..." }));
+  const b = h("button", { class: "act", type: "button", title: tip, "aria-label": "Save to..." }, icon("move"), h("span", { class: "lbl", text: "Save to..." }));
   b.addEventListener("click", () => guarded(() => saveMeetingTo(info)));
   return b;
 }
@@ -2206,7 +2206,7 @@ function buildMeeting(m) {
   more.addEventListener("click", () => showMenu(more, () => meetingMenu(m, titleBtn)));
   m.btns = {};
   const act = (kind, label, ic, tip) => {
-    const b = h("button", { class: "act", type: "button", title: tip, "data-tip": tip }, icon(ic), h("span", { text: label }));
+    const b = h("button", { class: "act", type: "button", title: tip, "data-tip": tip, "aria-label": label }, icon(ic), h("span", { class: "lbl", text: label }));
     b.addEventListener("click", () => startJob(m, kind));
     return (m.btns[kind] = b);
   };
@@ -3640,7 +3640,9 @@ function onJob(job) {
     if (job.state === "error") toast(/^Not logged in to Claude/.test(job.error) ? job.error : `${name} failed: ${job.error}`, "error");
     else {
       const msg = job.message || "";
-      toast(job.kind === "title" && msg.startsWith("titled: ") ? `Named "${msg.slice(8)}"` : `${name} done${msg ? ": " + msg : ""}`);
+      // a file of yours was kept and Steno's version put next to it: stays longer and says so with the warning look
+      const kept = msg.includes("so it was kept");
+      toast(job.kind === "title" && msg.startsWith("titled: ") ? `Named "${msg.slice(8)}"` : `${name} done${msg ? ": " + msg : ""}`, kept ? "warn" : undefined);
       guarded(() => refreshMeeting(job.session, job.kind === "summary" || job.kind === "todo" ? job.kind : null));
       if (job.kind === "title" || job.kind === "auto") scheduleProjects();  // the new title in the sidebar
     }

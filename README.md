@@ -57,6 +57,9 @@ something needs it, into `%USERPROFILE%\.steno\models`, so the first recording i
 | CAM++ speaker embeddings | voice recognition | about 28 MB (sherpa-onnx releases) |
 | pyannote segmentation 3.0 | speaker turns during the meeting | about 6 MB (sherpa-onnx releases) |
 
+Downloads are verified: the speaker model against a pinned SHA-256, the Whisper models by Hugging Face's
+own checks at a pinned commit (details in `docs/app.md`, "Model downloads").
+
 Run `uv run steno devices` to see which audio devices Steno will use.
 
 ## Using the app
@@ -226,7 +229,8 @@ Everything below is user data and never belongs in a git repository.
   chosen per 30 s chunk). Auto and switching are per stretch, not per word, and the first switch
   to a language needs its model loaded (a few seconds; the English models are a separate
   download).
-- A `summary.md` or `todo.md` you edit in a meeting folder is overwritten by the next run.
+- A `summary.md` or `todo.md` you edit in a meeting folder is kept: the next run saves Steno's
+  new version next to it as `summary (Steno <date time>).md` and says so.
 - First-run walkthrough, Mac/Linux and a packaged installer are on the later list.
 
 ## Development

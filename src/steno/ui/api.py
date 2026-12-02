@@ -45,6 +45,7 @@ _PROFILE_ID_RE = re.compile(r"^[0-9a-f]{8}$")
 _PROJECT_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 MAX_PATH_LEN = 1000
 DOCS = {"summary": "summary.md", "todo": "todo.md"}
+DOC_JOBS = ("summary", "todo", "auto")  # jobs that write summary.md / todo.md
 AUTO_JOB = "auto"  # the jobs that run by themselves after a recording (Settings)
 STEP_LABELS = {"finalize": "finalize", "clean": "clean-up", "title": "title",
                "summary": "summary", "todo": "to-do"}
@@ -170,22 +171,24 @@ class UiApp:
     def _with_sync(self, runners: dict[str, Runner]) -> dict[str, Runner]:
         """After every job, copy its results into the meeting folder."""
 
-        def wrap(fn: Runner) -> Runner:
+        def wrap(kind: str, fn: Runner) -> Runner:
             def run(session_dir: Path, params: dict[str, Any], progress: Progress) -> str:
                 result = fn(session_dir, params, progress)
+                notes: list[str] = []
                 try:
                     projects.sync(session_dir,
-                                  recording=session_dir.name == self.recorder.active_session())
+                                  recording=session_dir.name == self.recorder.active_session(),
+                                  aside=kind in DOC_JOBS, notes=notes)
                     project = projects.project_of(session_dir)
                     if project is not None:
                         projects.write_index(project, self.recorder.active_session())
                 except Exception:
                     log.exception("Could not update the meeting folder")
                 self.bus.publish("projects", {"session": session_dir.name})
-                return result
+                return "; ".join([result, *notes])
             return run
 
-        return {kind: wrap(fn) for kind, fn in runners.items()}
+        return {kind: wrap(kind, fn) for kind, fn in runners.items()}
 
     def _project(self, pid: str) -> projects.Project:
         if not _PROJECT_ID_RE.match(pid or ""):
