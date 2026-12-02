@@ -187,6 +187,7 @@ split_cos = 0.78             # clustering found one speaker: still accept a 2-wa
                              # centroids' cosine is at most this (0 = never) ...
 split_min_s = 20.0           # ... and the smaller cluster has this many seconds of solo speech
 merge_gap_s = 1.0            # same-speaker lines closer than this are joined
+repair_lines = true          # move a speaker change one or two words off a sentence boundary to it; merge 1-2 word fragments inside the other speaker's sentence
 recover = true               # kept audio only: decode stretches with speech turns but (almost) no words again
 recover_min_speech_s = 2.0   # ... a stretch needs this much turn speech
 recover_min_words_per_s = 0.5  # ... and fewer words per second of it than this

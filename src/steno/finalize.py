@@ -35,6 +35,10 @@ there is time to do better, and this module does:
    follows its neighbour), consecutive words of one speaker become a line. Sessions recorded
    before word timestamps were stored get approximate word times (spread over the line by
    length).
+3b. **Line repair** (``[post] repair_lines``, ``repair_lines``): a speaker change that the
+   diarization put a word or two off is moved to the sentence boundary, and a one- or two-word
+   fragment inside the other speaker's sentence is merged into it. Lines the user corrected
+   by hand (``reassign.json``) are never touched.
 4. **Names**: a cluster that the user named with ``steno name`` keeps that name (locked,
    by time overlap with the live lines that carried it); enrolled people matched by voice
    keep theirs; the rest are "Speaker N" in order of first appearance. Final speaker ids
@@ -340,6 +344,252 @@ def merge_lines(
         else:
             out.append(fl)
     return out
+
+
+# --------------------------------------------------------------------------- line repair
+
+TERMINAL_PUNCT = (".", "?", "!", "…")
+CLAUSE_PUNCT = TERMINAL_PUNCT + (",", ";", ":")
+BACKCHANNELS = frozenset({
+    "yeah", "yes", "ok", "okay", "mm", "mhm", "hm", "hmm", "uh-huh", "aha", "ja", "nej",
+    "precis", "exakt",
+})  # a reply of these words alone is its own turn, never a splice into somebody's sentence
+REPAIR_MAX_GAP_S = 0.5  # words are never moved or merged across a pause longer than this
+SNAP_MAX_WORDS = 4  # the sentence-boundary snap moves at most this many words
+SNAP_MAX_SPEECH_S = 0.8  # ... that take at most this long to say (see SNAP_WORD_CAP_S)
+SNAP_WORD_CAP_S = 0.4  # whisper stretches a word over the pause after it (a one-syllable word
+# gets 0.9 s, a stray one 2 s), so each word counts for at most this much speech
+SANDWICH_MAX_WORDS = 2  # a fragment this short between two lines of one other speaker is a splice
+REPAIR_MERGE_GAP_S = 0.3  # same-speaker lines this close, the first without a full stop, join
+PROTECT_MIN_OVERLAP_S = 0.15  # a line this much inside a user correction is left alone
+
+
+@dataclass
+class RepairReport:
+    snapped: int = 0  # speaker changes moved to a sentence boundary
+    merged: int = 0  # lines absorbed into a neighbour (splices and unfinished sentences)
+
+
+def ends_sentence(text: str) -> bool:
+    """The text ends in terminal punctuation (. ? ! …), closing quotes and brackets ignored."""
+    return text.rstrip("\"'”’)]}»").endswith(TERMINAL_PUNCT)
+
+
+def ends_open(text: str) -> bool:
+    """The text ends in a letter or digit: nothing, not even a comma, closes it."""
+    bare = text.rstrip("\"'”’)]}»")
+    return bool(bare) and bare[-1].isalnum()
+
+
+def _ends_clause(text: str) -> bool:
+    return text.rstrip("\"'”’)]}»").endswith(CLAUSE_PUNCT)
+
+
+def _first_letter(text: str) -> str:
+    return text.lstrip("\"'“‘([{«")[:1]
+
+
+def starts_lower(text: str) -> bool:
+    c = _first_letter(text)
+    return c.isalpha() and c.islower()
+
+
+def starts_upper(text: str) -> bool:
+    c = _first_letter(text)
+    return c.isalpha() and c.isupper()
+
+
+def is_backchannel(words: Sequence[Word]) -> bool:
+    """Every word is a backchannel token (``BACKCHANNELS``), punctuation and case ignored."""
+    return bool(words) and all(
+        w.text.strip(" .,!?…-\"'").casefold() in BACKCHANNELS for w in words
+    )
+
+
+def _speech_s(words: Sequence[Word]) -> float:
+    return sum(min(max(w.end - w.start, 0.0), SNAP_WORD_CAP_S) for w in words)
+
+
+def _chain_ok(words: Sequence[Word], gap_s: float = REPAIR_MAX_GAP_S) -> bool:
+    """No pause over ``gap_s`` between consecutive words."""
+    return all(b.start - a.end <= gap_s for a, b in zip(words, words[1:], strict=False))
+
+
+def protected_spans(session_dir: Path) -> list[tuple[str, float, float]]:
+    """``(source, t_start, t_end)`` of every line the user corrected ("Who is this?")."""
+    return [(r["source"], r["t_start"], r["t_end"])
+            for r in labels.read_rules(session_dir) if "source" in r]
+
+
+def _is_protected(fl: FinalLine, spans: Sequence[tuple[str, float, float]]) -> bool:
+    dur = fl.t_end - fl.t_start
+    for source, a, b in spans:
+        if source != fl.source:
+            continue
+        ov = min(b, fl.t_end) - max(a, fl.t_start)
+        if ov > PROTECT_MIN_OVERLAP_S or (ov > 0 and ov > 0.5 * dur):
+            return True
+    return False
+
+
+def _with_words(fl: FinalLine, words: Sequence[Word]) -> FinalLine:
+    return replace(fl, t_start=words[0].start, t_end=words[-1].end,
+                   text=" ".join(w.text for w in words), words=tuple(words))
+
+
+def _join(parts: Sequence[FinalLine]) -> FinalLine:
+    """One line from consecutive lines of a speaker (text in line order, not by timestamp)."""
+    lp = [p.avg_logprob for p in parts if p.avg_logprob is not None]
+    return replace(
+        parts[0],
+        t_start=min(p.t_start for p in parts),
+        t_end=max(p.t_end for p in parts),
+        text=" ".join(p.text for p in parts),
+        avg_logprob=float(np.mean(lp)) if lp else None,
+        words=tuple(w for p in parts for w in p.words),
+    )
+
+
+def _repairable(*parts: FinalLine, protected: Sequence[tuple[str, float, float]]) -> bool:
+    """Lines with word times, a known speaker and no user correction may be repaired."""
+    return all(
+        p.words and not p.speaker_id.startswith("live:") and not _is_protected(p, protected)
+        for p in parts
+    )
+
+
+def _is_splice(prev: FinalLine, frag: FinalLine, nxt: FinalLine, max_s: float) -> bool:
+    """``frag`` (1-2 words of one speaker) sits inside a sentence of the other speaker."""
+    if not (prev.speaker_id == nxt.speaker_id != frag.speaker_id):
+        return False
+    if len(frag.words) > SANDWICH_MAX_WORDS or nxt.t_end - prev.t_start > max_s:
+        return False
+    if (abs(frag.t_start - prev.t_end) > REPAIR_MAX_GAP_S
+            or abs(nxt.t_start - frag.t_end) > REPAIR_MAX_GAP_S):
+        return False
+    if is_backchannel(frag.words) or (starts_upper(frag.text) and ends_sentence(frag.text)):
+        return False  # "Yeah." / "No.": an answer, not a piece of the other's sentence
+    return not ends_sentence(prev.text) or starts_lower(nxt.text)
+
+
+def _snap_forward(first: FinalLine, second: FinalLine) -> tuple[FinalLine, FinalLine] | None:
+    """``first`` stops mid-sentence and ``second`` starts lower-case: its leading words, up to
+    the first one that closes a clause, finish ``first``'s sentence."""
+    if not (ends_open(first.text) and starts_lower(second.text)):
+        return None
+    ws = second.words
+    if abs(ws[0].start - first.words[-1].end) > REPAIR_MAX_GAP_S:
+        return None
+    for k, w in enumerate(ws[:SNAP_MAX_WORDS], start=1):
+        if not _ends_clause(w.text):
+            continue
+        block = ws[:k]
+        if (k >= len(ws) or is_backchannel(block) or not _chain_ok(block)
+                or _speech_s(block) > SNAP_MAX_SPEECH_S):
+            return None
+        return (_with_words(first, first.words + tuple(block)), _with_words(second, ws[k:]))
+    return None
+
+
+def _snap_backward(first: FinalLine, second: FinalLine) -> tuple[FinalLine, FinalLine] | None:
+    """``second`` starts lower-case after ``first`` stopped mid-sentence, and ``first`` ends in
+    the first words of a new capitalised sentence: those words belong to ``second``."""
+    ws = first.words
+    if not (ends_open(first.text) and starts_lower(second.text)):
+        return None
+    if is_backchannel(second.words[:1]):
+        return None
+    cut = next((i for i in range(len(ws) - 1, -1, -1) if ends_sentence(ws[i].text)), None)
+    if cut is None or len(ws) - cut - 1 > SNAP_MAX_WORDS - 1:
+        return None
+    tail = ws[cut + 1 :]
+    if (not tail or not starts_upper(tail[0].text) or is_backchannel(tail)
+            or any(_ends_clause(w.text) for w in tail) or not _chain_ok(tail)
+            or abs(second.words[0].start - tail[-1].end) > REPAIR_MAX_GAP_S
+            or _speech_s(tail) > SNAP_MAX_SPEECH_S):
+        return None
+    return (_with_words(first, ws[: cut + 1]), _with_words(second, tail + second.words))
+
+
+def _repair_stream(
+    lines: list[FinalLine], protected: Sequence[tuple[str, float, float]],
+    max_s: float, unfinished_gap_s: float, report: RepairReport,
+) -> list[FinalLine]:
+    # 1. splices: a 1-2 word fragment inside the other speaker's sentence
+    out: list[FinalLine] = []
+    i = 0
+    while i < len(lines):
+        if (
+            out and i + 1 < len(lines)
+            and _repairable(out[-1], lines[i], lines[i + 1], protected=protected)
+            and _is_splice(out[-1], lines[i], lines[i + 1], max_s)
+        ):
+            out[-1] = _join([out[-1], lines[i], lines[i + 1]])
+            report.merged += 2
+            i += 2
+        else:
+            out.append(lines[i])
+            i += 1
+    # 2. speaker changes inside a sentence move to the sentence boundary
+    for i in range(1, len(out)):
+        a, b = out[i - 1], out[i]
+        if a.speaker_id == b.speaker_id or not _repairable(a, b, protected=protected):
+            continue
+        moved = _snap_forward(a, b) or _snap_backward(a, b)
+        if moved is not None:
+            out[i - 1], out[i] = moved
+            report.snapped += 1
+    # 3. an unfinished sentence of one speaker, resumed at once
+    final: list[FinalLine] = []
+    for fl in out:
+        prev = final[-1] if final else None
+        if (
+            prev is not None and prev.speaker_id == fl.speaker_id
+            and _repairable(prev, fl, protected=protected)
+            and not ends_sentence(prev.text) and fl.t_start - prev.t_end < unfinished_gap_s
+            and fl.t_end - prev.t_start <= max_s
+        ):
+            final[-1] = _join([prev, fl])
+            report.merged += 1
+        else:
+            final.append(fl)
+    return final
+
+
+def repair_lines(
+    lines: Sequence[FinalLine],
+    protected: Sequence[tuple[str, float, float]] = (),
+    max_s: float = MAX_MERGED_S,
+    unfinished_gap_s: float = REPAIR_MERGE_GAP_S,
+) -> tuple[list[FinalLine], RepairReport]:
+    """Fix speaker changes the diarization put a word or two off (after words have speakers).
+
+    Each stream is repaired on its own; lines without word times, with an unknown speaker or
+    inside a ``protected`` span (the user's corrections, ``protected_spans``) are never touched.
+    In order:
+
+    1. *Splice*: a fragment of 1-2 words whose neighbours on both sides are the same other
+       speaker, within ``REPAIR_MAX_GAP_S``, joins them into one line ("Do you" / "think" /
+       "it's a bad idea" from two speakers) unless it is a standalone reply (capitalised and
+       ending in terminal punctuation, or only backchannel tokens: "Yeah.", "mhm").
+    2. *Snap*: at a speaker change where the earlier line ends without any punctuation and the
+       later one starts lower-case, the later line's leading words up to the first that ends
+       a clause (``.?!…,;:``) go back to the earlier speaker (at most ``SNAP_MAX_WORDS`` words
+       and ``SNAP_MAX_SPEECH_S`` of speech, no pause over ``REPAIR_MAX_GAP_S``; never a lone
+       backchannel, never the whole later line). Failing that, trailing words of the earlier
+       line that open a capitalised sentence after a full stop move to the later speaker.
+    3. *Unfinished*: lines of one speaker closer than ``unfinished_gap_s``, the first not
+       ending in terminal punctuation, are joined (``merge_lines`` usually did it already).
+    """
+    report = RepairReport()
+    by_source: dict[str, list[FinalLine]] = {}
+    for fl in lines:
+        by_source.setdefault(fl.source, []).append(fl)
+    out: list[FinalLine] = []
+    for source_lines in by_source.values():
+        out.extend(_repair_stream(source_lines, protected, max_s, unfinished_gap_s, report))
+    out.sort(key=lambda fl: (fl.t_start, fl.t_end))
+    return out, report
 
 
 # --------------------------------------------------------------------------- longform ASR
@@ -861,6 +1111,7 @@ class FinalizeResult:
     fell_back: bool = False  # refined mode asked for, but the session had no revisions
     diar_source: str = ""  # fast: "incremental" (diar.bin) or "windows" (windows.bin)
     recovery: RecoveryReport | None = None  # None: not attempted (disabled, off mode, no turns)
+    repairs: RepairReport | None = None  # None: ``[post] repair_lines`` is off
 
 
 def load_flac(path: Path) -> np.ndarray:
@@ -1101,6 +1352,9 @@ def finalize_session(
 
     # 3. words -> speakers ---------------------------------------------------------------
     final_lines = merge_lines(build_final_lines(lines, by_stream), cfg.post.merge_gap_s)
+    repairs: RepairReport | None = None
+    if cfg.post.repair_lines:  # speaker changes a word or two off; the user's corrections stay
+        final_lines, repairs = repair_lines(final_lines, protected_spans(session_dir))
 
     # 4. write ---------------------------------------------------------------------------
     started = _started_at(meta, session_dir)
@@ -1151,7 +1405,7 @@ def finalize_session(
     result = FinalizeResult(
         len(out), len(live), redone, len(flagged), sorted(speakers, key=lambda t: -t[2]),
         time.perf_counter() - t_begin, audio_s, fix_report, diar_seconds, mode, report,
-        diarization, revised, fell_back, diar_source, recovery,
+        diarization, revised, fell_back, diar_source, recovery, repairs,
     )
     _write_outputs(session_dir, out, names, result, cfg, num_speakers, full_asr)
     if (session_dir / labels.REASSIGN_NAME).is_file():  # final.md shows the user's corrections
@@ -1279,6 +1533,8 @@ def _write_outputs(
         "recovered_stretches": None if result.recovery is None else result.recovery.stretches,
         "recovered_words": None if result.recovery is None else result.recovery.words,
         "recovery_note": None if result.recovery is None else result.recovery.note,
+        "line_repairs": None if result.repairs is None else {
+            "snapped": result.repairs.snapped, "merged": result.repairs.merged},
         "num_speakers": num_speakers,
         "llm_fix": result.llm_fix,
         "seconds": round(result.seconds, 1),

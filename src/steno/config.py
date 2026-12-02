@@ -230,6 +230,9 @@ class PostConfig:
     # centroids' cosine is at most this (0 = never split) ...
     split_min_s: float = 20.0  # ... and the smaller cluster has this many seconds of solo speech
     merge_gap_s: float = 1.0  # same-speaker lines closer than this are joined in final.jsonl
+    # Line repair: a speaker change one or two words off the sentence boundary is moved to it and
+    # a one-word fragment inside the other speaker's sentence is merged into it.
+    repair_lines: bool = True
     # Quiet speech the ASR missed: where the final diarization has speech but the transcript has
     # (almost) no words, those stretches are decoded again from the kept audio after lifting
     # their level. Needs kept audio; without it nothing is recovered.

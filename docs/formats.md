@@ -219,6 +219,18 @@ layer keep working on it. `steno show --final` prints the final transcript, `ste
   shorter than `[post] merge_gap_s` are joined, so a line is a speaker's stretch of speech,
   at most 20 s. Overlapping speech gives overlapping `t_start`/`t_end` of different
   speakers; the file is ordered by `t_start`.
+- Line repair (`[post] repair_lines`, on by default; needs word times, so lines of sessions
+  without them are left alone). After words have speakers, a speaker change that sits a word or
+  two off a sentence boundary is moved to it: when the earlier line ends without any
+  punctuation and the next one starts lower-case, the next line's leading words up to the first
+  one ending in `.?!…,;:` (at most 4 words and about 0.8 s of speech, no pause over 0.5 s, never
+  a lone backchannel) go back to the earlier speaker; failing that, trailing words that open a
+  capitalised sentence after a full stop go to the next speaker. A fragment of 1-2 words whose
+  neighbours on both sides are one other speaker (gaps under 0.5 s) is merged into them, unless
+  it is a standalone reply (capitalised and ending in `.?!…`, or only `yeah`, `okay`, `mhm`,
+  `ja`, `nej`, `precis`, ...). Same-speaker lines under 0.3 s apart, the first without a full
+  stop, are joined. Lines the user corrected ("Who is this?", `reassign.json`) and lines with an
+  unknown speaker (`U`) are never changed.
 - `words` and `avg_logprob` are as in the live file (lines that were transcribed again carry
   the new values; a joined line carries the mean confidence). Lines from sessions without word
   timestamps have no `words`.
@@ -234,7 +246,8 @@ again / considered; longform: `asr_redone` = long-form lines before speaker spli
 `full_asr` (selective mode only), `longform` (`null` unless longform: `lines`, `words`,
 `echo_words_dropped`, `streams_kept_live`, `seconds`), `recovered_stretches` / `recovered_words` /
 `recovery_note` (quiet-speech recovery below; `null` when it did not run, `recovery_note` says
-e.g. `no kept audio for mic`), `diarization` (a text naming the method that was used,
+e.g. `no kept audio for mic`), `line_repairs` (`null` when `[post] repair_lines` is off, else `snapped`: speaker changes moved to a
+sentence boundary, `merged`: lines absorbed into a neighbour), `diarization` (a text naming the method that was used,
 including `diar.bin` for the incremental source), `num_speakers`, `llm_fix` (counts and
 the rejected edits, which contain transcript text) and timings. No biometric data.
 
