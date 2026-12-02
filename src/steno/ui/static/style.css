@@ -373,9 +373,6 @@ h1 { margin: 0; font-family: var(--display); font-size: 14px; font-weight: 600; 
 .pchip.add:hover, .pchip.cnt:hover { background: var(--fill); color: var(--text); border-color: var(--line-hi); }
 .pchip.pick { cursor: pointer; padding: 0 9px; }
 .pchip.pick:hover { background: var(--fill); border-color: var(--line-hi); }
-.namer-pick { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.np-l { color: var(--faint); font-size: 12.5px; }
-.mstick .namer { margin: 10px 0 0; }
 /* guests: people without a voice profile yet carry a small "guest" tag */
 .pc-tag { flex: none; color: var(--faint); font-size: 11px; font-weight: 500; }
 .pchip.guest { border-style: dashed; border-color: var(--line-hi); }
@@ -486,13 +483,17 @@ h1 { margin: 0; font-family: var(--display); font-size: 14px; font-weight: 600; 
 .who .unsure { margin-left: 3px; color: var(--faint); font-weight: 500; }
 .seg.enter { animation: seg-in 0.4s var(--ease); }
 .seg p.revised { animation: revised 1.4s ease-out; }
-.namer {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 10px 34px; padding: 10px; border: 1px solid var(--line-hi);
-  border-radius: var(--r-md); background: var(--pop); box-shadow: var(--shadow-pop); animation: pop-in 0.22s var(--ease);
-}
-.namer .text { flex: 1 1 160px; }
-.namer label { color: var(--dim); font-size: 12.5px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
-.namer input[type="checkbox"] { accent-color: var(--accent); }
+/* "Who is this?" menu: which lines change (radio list), then who */
+.ra-scope { display: grid; gap: 1px; padding: 2px 4px 4px; }
+.ra-scope label { display: flex; align-items: center; gap: 8px; min-height: 30px; padding: 2px 8px; border-radius: var(--r-sm); cursor: pointer; font-size: 13px; color: var(--body); }
+.ra-scope label:hover { background: var(--fill-hi); }
+.ra-scope label:has(input:checked) { color: var(--text); font-weight: 600; }
+.ra-scope input, .ra-rem input { margin: 0; accent-color: var(--accent); flex: none; }
+.ra-scope .ra-t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ra-scope small { flex: none; color: var(--faint); font-size: 11.5px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.ra-rem { display: flex; align-items: center; gap: 8px; padding: 4px 12px 8px; color: var(--dim); font-size: 12.5px; cursor: pointer; }
+.ra-rem[hidden] { display: none; }
+.menu:has(.ra-scope) { min-width: 270px; }
 .empty-meeting { display: flex; align-items: center; gap: 10px; color: var(--faint); font-size: 13px; padding: 16px 0 6px; }
 
 /* ---------------------------------------------------------------- recording dock */
@@ -734,7 +735,6 @@ dialog::backdrop { background: rgba(5, 12, 20, 0.6); animation: fade-in 0.2s eas
   .seg p { font-size: 14px; }
   .avatar { display: none; }
   .seg .avatar { display: none; }
-  .namer { margin-left: 0; }
   .pc-name { max-width: 110px; }
   .md { padding-left: 14px; }
   .jobchip span { display: none; }
@@ -819,7 +819,7 @@ html.light ::selection { background: rgba(var(--tint), 0.35); color: inherit; }
 html.light body.browser { background: var(--light-solid); }
 html.light .text:hover { border-color: var(--faint); }
 html.light .bar i { background: var(--text); }
-html.light .namer input[type="checkbox"] { accent-color: var(--accent); }
+html.light .ra-scope input, html.light .ra-rem input { accent-color: var(--accent); }
 html.light .resizer:hover::after, html.light .resizer:focus-visible::after, html.light body.resizing .resizer::after { background: var(--line-hi); }
 html.light .menu-btn.badge::after { box-shadow: none; }
 html.light dialog { box-shadow: 0 16px 48px rgba(var(--ink-rgb), 0.18); }

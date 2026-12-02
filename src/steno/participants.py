@@ -6,12 +6,14 @@ A small plain-text file in the session directory (no biometric data, only voice 
 
 ``profiles`` are the enrolled people expected in the meeting; ``guests`` are people who are in
 the meeting but have no voice profile (names only, never a voice); ``count`` is the expected
-number of speakers (optional, may be larger than both lists). No profiles and no guests means
-"anybody": live recognition and finalize then match against every voice profile, exactly as
-without the file. Any entry narrows matching to the listed profiles (a list of guests only
-means "no profiles": a stranger must not be mistaken for an unrelated enrolled person), which
-makes a small meeting much less error-prone. The file is read while recording (every few
-seconds), so it can change during the meeting.
+number of speakers (optional, may be larger than both lists). ``excluded`` (only written when
+non-empty) lists enrolled people who must not be matched in this meeting: the user said a speaker
+the recognition took for them was somebody else (reassign speaker, ``steno.labels``). No profiles
+and no guests means "anybody": live recognition and finalize then match against every voice
+profile, exactly as without the file. Any entry narrows matching to the listed profiles (a list
+of guests only means "no profiles": a stranger must not be mistaken for an unrelated enrolled
+person), which makes a small meeting much less error-prone. The file is read while recording
+(every few seconds), so it can change during the meeting.
 
 Reads never raise (a damaged file is the same as no file); writes are atomic and serialised
 inside this process, so the UI thread and the engine thread cannot tear it.
@@ -59,6 +61,7 @@ class Participants:
     profiles: tuple[str, ...] = ()
     count: int | None = None
     guests: tuple[str, ...] = ()
+    excluded: tuple[str, ...] = ()  # profile ids never matched in this meeting
 
     @property
     def restricts(self) -> bool:
@@ -67,13 +70,22 @@ class Participants:
         return bool(self.profiles or self.guests)
 
     def to_json(self) -> dict[str, Any]:
-        return {"profiles": list(self.profiles), "guests": list(self.guests), "count": self.count}
+        out: dict[str, Any] = {"profiles": list(self.profiles), "guests": list(self.guests),
+                               "count": self.count}
+        if self.excluded:
+            out["excluded"] = list(self.excluded)
+        return out
 
 
-def _clean(profiles: Iterable[Any], count: Any, guests: Iterable[Any] = ()) -> Participants:
+def _clean(profiles: Iterable[Any], count: Any, guests: Iterable[Any] = (),
+           excluded: Iterable[Any] = ()) -> Participants:
+    out: dict[str, None] = {}
+    for p in excluded:
+        if isinstance(p, str) and _ID_RE.match(p):
+            out.setdefault(p)
     seen: dict[str, None] = {}
     for p in profiles:
-        if isinstance(p, str) and _ID_RE.match(p):
+        if isinstance(p, str) and _ID_RE.match(p) and p not in out:
             seen.setdefault(p)
     n = None
     if isinstance(count, int) and not isinstance(count, bool) and 1 <= count <= MAX_COUNT:
@@ -83,7 +95,8 @@ def _clean(profiles: Iterable[Any], count: Any, guests: Iterable[Any] = ()) -> P
         name = clean_guest(g)
         if name is not None:
             names.setdefault(name.casefold(), name)
-    return Participants(tuple(seen)[:MAX_PROFILES], n, tuple(names.values())[:MAX_GUESTS])
+    return Participants(tuple(seen)[:MAX_PROFILES], n, tuple(names.values())[:MAX_GUESTS],
+                        tuple(out)[:MAX_PROFILES])
 
 
 def path_of(session_dir: Path) -> Path:
@@ -99,8 +112,10 @@ def read(session_dir: Path) -> Participants:
     if not isinstance(data, dict):
         return Participants()
     profiles, guests = data.get("profiles"), data.get("guests")  # no "guests" key: an older file
+    excluded = data.get("excluded")
     return _clean(profiles if isinstance(profiles, list) else [], data.get("count"),
-                  guests if isinstance(guests, list) else [])
+                  guests if isinstance(guests, list) else [],
+                  excluded if isinstance(excluded, list) else [])
 
 
 def exists(session_dir: Path) -> bool:
@@ -109,7 +124,8 @@ def exists(session_dir: Path) -> bool:
 
 def write(session_dir: Path, participants: Participants) -> Participants:
     """Store ``participants`` (cleaned). Returns what was written."""
-    clean = _clean(participants.profiles, participants.count, participants.guests)
+    clean = _clean(participants.profiles, participants.count, participants.guests,
+                   participants.excluded)
     data = {"v": 1, **clean.to_json()}
     atomic_write_text(path_of(session_dir), json.dumps(data, indent=2) + "\n")
     return clean
@@ -135,9 +151,12 @@ def update(
     guests: Iterable[str] | None = None,
     add_guest: str | None = None,
     remove_guest: str | None = None,
+    exclude: str | None = None,
 ) -> Participants:
     """Read-modify-write: replace the lists (``profiles``, ``guests``), add or remove one profile
-    id or guest name, set (or clear) the expected count. Anything not mentioned stays as it was."""
+    id or guest name, set (or clear) the expected count, keep one person out of the matching
+    (``exclude``; putting them in the list again, ``add`` / ``profiles``, lifts it). Anything not
+    mentioned stays as it was."""
     with _lock:
         cur = read(session_dir)
         ids = list(cur.profiles if profiles is None else profiles)
@@ -151,13 +170,18 @@ def update(
         if remove_guest is not None:
             names = [g for g in names if not same_name(g, remove_guest)]
         n = None if clear_count else (count if count is not None else cur.count)
-        return write(session_dir, Participants(tuple(ids), n, tuple(names)))
+        out = [p for p in cur.excluded if p not in ids]  # a person put back in is matched again
+        if exclude is not None and exclude not in out:
+            out.append(exclude)
+            ids = [p for p in ids if p != exclude]
+        return write(session_dir, Participants(tuple(ids), n, tuple(names), tuple(out)))
 
 
 def restrict(profiles: list, participants: Participants) -> list:
     """``profiles`` (objects with an ``id``) narrowed to the participants; all when no list. A list
-    of guests only keeps nobody."""
+    of guests only keeps nobody. People the meeting excludes are never kept."""
+    out = set(participants.excluded)
     if not participants.restricts:
-        return list(profiles)
-    keep = set(participants.profiles)
+        return [p for p in profiles if p.id not in out]
+    keep = set(participants.profiles) - out
     return [p for p in profiles if p.id in keep]

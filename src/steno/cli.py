@@ -649,7 +649,7 @@ def cmd_show(args: argparse.Namespace) -> int:
     if session_dir is None:
         return 1
     if args.final:
-        segments = finalize.read_final(session_dir)
+        segments = finalize.read_final_resolved(session_dir)
         if not segments:
             print("error: no final transcript; run `steno finalize` first", file=sys.stderr)
             return 1

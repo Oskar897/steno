@@ -858,7 +858,7 @@ class UiApp:
         if view == "final" and not has_final:
             raise ApiError(404, "this session has no final transcript")
         if use_final:
-            segments = finalize.read_final(d)
+            segments = finalize.read_final_resolved(d)  # with the user's corrections
             kind = "final"
         else:
             segments = labels.resolve_segments(d, transcript.read_best(d))
@@ -929,6 +929,7 @@ class UiApp:
             # and finalize runs again, see ops.name_final_speaker)
             e["can_name"] = is_cluster and (kind == "live" or not named)
             e["named"] = named
+            e["can_reassign"] = True  # anyone can be corrected ("Who is this?")
             out.append(e)
         out.sort(key=lambda e: -e["seconds"])
         return out
@@ -996,7 +997,7 @@ class UiApp:
         ids: set[str] = set()
         segments = labels.resolve_segments(d, transcript.read_best(d))
         if (d / finalize.FINAL_NAME).is_file():
-            segments = segments + finalize.read_final(d)
+            segments = segments + finalize.read_final_resolved(d)
         for seg in segments:
             if seg.speaker_id and seg.speaker_id.startswith(labels.PROFILE_PREFIX):
                 ids.add(seg.speaker_id[len(labels.PROFILE_PREFIX):])
@@ -1065,6 +1066,7 @@ class UiApp:
 
         for cluster in ops.named_guest_clusters(session_dir, [name]).values():
             labels.SessionLabels(session_dir).set_cluster_name(cluster, profile.name, profile.id)
+        labels.bind_reassigned_name(session_dir, name, profile.id, profile.name)
         participants.update(session_dir, add=profile.id, remove_guest=name)
         labels.regenerate_markdown(session_dir)
         self.bus.publish("participants", {"session": session_dir.name})
@@ -1165,6 +1167,154 @@ class UiApp:
             note += "; run Finalize to update the transcript"
         self.bus.publish("names", {"session": session_id})
         return {"ok": True, "message": note}
+
+    # -- who is this? (reassign speakers) -----------------------------------------------
+
+    def reassign(self, session_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """``{seq? | speaker?, scope: "line" | "from" | "all", name? | profile?, guest?, view?}``:
+        say who spoke a line, from this line on, or in all lines of its speaker. Works while
+        recording and afterwards, on the live or the final transcript (``view``, default: the
+        one the page shows). Stored as corrections on top of the labels (``labels.add_rules``);
+        no voice profile is touched, and a voice is only offered after the meeting
+        (``ops.sync_reassigned_voices``). See ``docs/app.md``."""
+        from steno import finalize, ops
+
+        d = self._session_dir(session_id)
+        scope = body.get("scope", "all")
+        if scope not in ("line", "from", "all"):
+            raise ApiError(400, "scope must be line, from or all")
+        view = body.get("view")
+        if view not in (None, "live", "final"):
+            raise ApiError(400, "view must be live or final")
+        has_final = finalize.has_final(d)
+        ns = view or ("final" if has_final else "live")
+        if ns == "final" and not has_final:
+            raise ApiError(404, "this session has no final transcript")
+        running = self.jobs.running()
+        if running is not None and running.session == d.name and running.kind in (
+                "finalize", AUTO_JOB):
+            raise ApiError(409, "the transcript is being finalized; try again when it is done")
+        seq, speaker = body.get("seq"), body.get("speaker")
+        if (seq is None) == (speaker is None):
+            raise ApiError(400, "send either seq (a line) or speaker (its speaker id)")
+        if seq is not None and (not isinstance(seq, int) or isinstance(seq, bool)):
+            raise ApiError(400, "seq must be a whole number")
+        if speaker is not None and (not isinstance(speaker, str) or not speaker):
+            raise ApiError(400, "speaker must be a speaker id")
+        if speaker is not None and scope != "all":
+            raise ApiError(400, "a speaker id can only be changed for all its lines")
+        to = self._reassign_target(body)
+
+        segs = (finalize.read_final_resolved(d) if ns == "final"
+                else labels.resolve_segments(d, transcript.read_best(d)))
+        anchor = next((x for x in segs if (x.seq == seq if seq is not None
+                                           else x.speaker_id == speaker)), None)
+        if anchor is None:
+            raise ApiError(404, "no such line" if seq is not None else "no such speaker")
+        named = anchor.speaker.strip().casefold()
+        same = [x for x in segs if x.speaker.strip().casefold() == named]  # what the page groups
+        ids = sorted({x.speaker_id for x in same if x.speaker_id}) or []
+        new_id = labels.target_id(to)
+        rules: list[dict[str, Any]] = []
+        count = 0  # lines that change now (a speaker rule also covers the lines still to come)
+        if ns == "final" or scope == "line" or not anchor.speaker_id:
+            if scope == "line":
+                moved = [anchor]
+            elif scope == "from":
+                moved = [x for x in same if x.t_start >= anchor.t_start - 0.05]
+            else:
+                moved = same
+            for x in moved:
+                if x.speaker_id == new_id:
+                    continue
+                rule = {"source": x.source, "t_start": x.t_start, "t_end": x.t_end, "ns": ns,
+                        "to": to}
+                if ns == "final":
+                    rule["was"] = x.speaker_id or ""
+                rules.append(rule)
+            count = len(rules)
+        else:
+            start = anchor.t_start if scope == "from" else 0.0
+            rules = [{"speaker": i, "from": start, "to": to} for i in ids if i != new_id]
+            count = sum(1 for x in same if x.speaker_id != new_id and x.t_start >= start - 0.05)
+        if not rules:
+            raise ApiError(400, f"these lines are already shown as {to['name']}")
+        try:
+            labels.add_rules(d, rules)
+        except labels.ReassignError as exc:
+            raise ApiError(409, str(exc)) from exc
+
+        # a recognised person who was wrong for (part of) the meeting is not matched any more
+        left = []
+        if scope != "line":
+            left = sorted({i[len(labels.PROFILE_PREFIX):] for i in ids
+                           if i.startswith(labels.PROFILE_PREFIX) and i != new_id
+                           and _PROFILE_ID_RE.match(i[len(labels.PROFILE_PREFIX):])})
+        for pid in left:
+            participants.update(d, exclude=pid)
+        self._reassign_people(d, to)
+        recording = session_id == self.recorder.active_session()
+        offer = None
+        if not recording:
+            try:
+                ops.clean_pending(d)
+                if self.cfg.profiles.update != "off":
+                    self._store_call(lambda: ops.sync_reassigned_voices(
+                        d, self.cfg.profiles.auto_update_min_s))
+                offer = next((r for r in profile_updates.summary(d)
+                              if r["id"] == profile_updates.guest_id(to["name"])), None)
+            except Exception:  # the voice is optional: the correction itself worked
+                log.exception("Could not keep the voice of %s", to["name"])
+        try:
+            ops.regenerate_markdown_files(d)
+            projects.sync(d, recording=recording, docs=False)
+        except Exception:
+            log.exception("Could not update the transcript files of %s", session_id)
+        self.bus.publish("participants", {"session": session_id})
+        self.bus.publish("names", {"session": session_id})
+        stale = [k for k, name in (("summary", "summary.md"), ("to-do", "todo.md"))
+                 if (d / name).is_file()]
+        message = f"{to['name']}: {count} line{'s' if count != 1 else ''}"
+        if scope != "line" and ns == "live" and recording:
+            message += " and what they say next"
+        if recording and self.cfg.profiles.update != "off":
+            message += "; the voice can be saved after the meeting"
+        if stale:
+            message += f"; the {' and '.join(stale)} still use the old name, make it again"
+        return {"ok": True, "message": message, "name": to["name"],
+                "profile": to.get("profile_id"), "lines": count, "stale": stale,
+                "offer": offer, "excluded": left}
+
+    def _reassign_target(self, body: dict[str, Any]) -> dict[str, Any]:
+        """The person a correction points at: an enrolled person (``profile``, or a ``name`` that
+        is one) or a name given by hand (a guest without a voice profile)."""
+        profile = body.get("profile")
+        people = self._store_call(lambda: self._store_factory().list())
+        if profile is not None:
+            person = next((p for p in people if p.id == profile), None) \
+                if isinstance(profile, str) and _PROFILE_ID_RE.match(profile) else None
+            if person is None:
+                raise ApiError(400, f"no such person: {profile}")
+            return {"name": person.name, "profile_id": person.id}
+        name = clean_name(body.get("name"))
+        person = next((p for p in people if participants.same_name(p.name, name)), None)
+        if person is not None:  # typing the name of somebody in People is picking them
+            return {"name": person.name, "profile_id": person.id}
+        clean = participants.clean_guest(name)
+        if clean is None:
+            raise ApiError(400, "a name can have letters, digits, spaces and . , ' ( ) -")
+        return {"name": clean}
+
+    def _reassign_people(self, d: Path, to: dict[str, Any]) -> None:
+        """The person (or guest) a line was moved to joins the meeting's list when it has one
+        (an empty list means everybody, so adding one would wrongly narrow it)."""
+        if not participants.read(d).restricts:
+            return
+        pid = to.get("profile_id")
+        if pid:
+            participants.update(d, add=pid, remove_guest=to["name"])
+        else:
+            participants.update(d, add_guest=to["name"])
 
     # -- jobs ---------------------------------------------------------------------
 

@@ -281,6 +281,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return app.meeting_archive(segs[1], body)
             if n == 3 and segs[0] == "sessions" and segs[2] == "name":
                 return app.name_speaker(segs[1], body)
+            if n == 3 and segs[0] == "sessions" and segs[2] == "reassign":
+                return app.reassign(segs[1], body)
             if n == 3 and segs[0] == "sessions" and segs[2] == "jobs":
                 return app.start_job(segs[1], body)
             if n == 3 and segs[0] == "sessions" and segs[2] == "participants":

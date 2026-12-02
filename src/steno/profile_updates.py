@@ -122,6 +122,56 @@ def put_guest(session_dir: Path, item: Pending) -> None:
         _write(session_dir, rest + [item])
 
 
+def discard_people(session_dir: Path, profile_ids: set[str]) -> int:
+    """Drop the pending samples of these enrolled people (the guests stay). Returns how many
+    entries went."""
+    if not profile_ids:
+        return 0
+    with _lock:
+        items = load(session_dir)
+        keep = [i for i in items if i.guest or i.profile_id not in profile_ids]
+        if len(keep) != len(items):
+            _write(session_dir, keep)
+        return len(items) - len(keep)
+
+
+def discard(session_dir: Path, ids: set[str]) -> int:
+    """Drop the pending entries with these ids (people and guests alike)."""
+    if not ids:
+        return 0
+    with _lock:
+        items = load(session_dir)
+        keep = [i for i in items if i.profile_id not in ids]
+        if len(keep) != len(items):
+            _write(session_dir, keep)
+        return len(items) - len(keep)
+
+
+def discard_matching(session_dir: Path, profile_id: str, vectors: np.ndarray,
+                     min_cos: float = 0.9999) -> int:
+    """Drop the pending samples of an enrolled person that are (the same) window embeddings as
+    ``vectors``: voice the recognition took for them in lines that were corrected to somebody
+    else. Returns the number of samples dropped."""
+    if len(vectors) == 0:
+        return 0
+    with _lock:
+        items = load(session_dir)
+        dropped = 0
+        out = []
+        for item in items:
+            if item.guest or item.profile_id != profile_id:
+                out.append(item)
+                continue
+            sims = _normalise_rows(item.embeddings) @ _normalise_rows(vectors).T
+            gone = sims.max(axis=1) >= min_cos
+            dropped += int(gone.sum())
+            if not gone.all():
+                out.append(replace(item, embeddings=item.embeddings[~gone]))
+        if dropped:
+            _write(session_dir, out)
+        return dropped
+
+
 def clear(session_dir: Path) -> None:
     """Drop every pending update of the session."""
     with _lock:

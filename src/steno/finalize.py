@@ -507,8 +507,16 @@ def live_names(session_dir: Path, segments: Sequence[Segment]) -> list[LiveName]
     """The named speakers of the live transcript (manual cluster names and profile matches)."""
     data = labels.SessionLabels(session_dir).load()
     ids = labels.effective_speaker_ids(session_dir, list(segments))
+    # lines the user moved to somebody ("Who is this?") count as named by hand, whoever they were
+    moved = {seg.seq: (seg, hit) for seg, _, hit in
+             labels.reassigned_lines(session_dir, list(segments))}
     out = []
     for seg in segments:
+        if seg.seq in moved:
+            shown, hit = moved[seg.seq]
+            out.append(LiveName(seg.source, seg.t_start, seg.t_end, shown.speaker,
+                                hit.get("profile_id"), True))
+            continue
         sid = ids.get(seg.seq, "")
         if sid.startswith(labels.PROFILE_PREFIX):
             pid = sid[len(labels.PROFILE_PREFIX):]
@@ -881,6 +889,8 @@ def finalize_session(
         diarization, revised, fell_back, diar_source,
     )
     _write_outputs(session_dir, out, names, result, cfg, num_speakers, full_asr)
+    if (session_dir / labels.REASSIGN_NAME).is_file():  # final.md shows the user's corrections
+        write_final_markdown(session_dir)
     return result
 
 
@@ -1012,4 +1022,18 @@ def has_final(session_dir: Path) -> bool:
 
 
 def read_final(session_dir: Path) -> list[Segment]:
+    """``final.jsonl`` exactly as finalize wrote it (its own speaker ids, no corrections)."""
     return transcript.read_segments(session_dir, name=FINAL_NAME)
+
+
+def read_final_resolved(session_dir: Path) -> list[Segment]:
+    """``final.jsonl`` with the user's corrections ("Who is this?", ``reassign.json``) applied:
+    what the app, the summary and the exports show."""
+    return labels.resolve_final(session_dir, read_final(session_dir))
+
+
+def write_final_markdown(session_dir: Path) -> None:
+    """Rewrite ``final.md`` with the corrected names."""
+    atomic_write_text(
+        Path(session_dir) / FINAL_MARKDOWN_NAME,
+        "".join(format_line(s) + "\n\n" for s in read_final_resolved(session_dir)))

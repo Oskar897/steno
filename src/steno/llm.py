@@ -329,10 +329,10 @@ def load_source_transcript(session_dir: Path) -> tuple[list[Segment], str]:
     a session is chosen (``steno clean`` reads it too).
     """
     session_dir = Path(session_dir)
-    from steno.finalize import has_final, read_final
+    from steno.finalize import has_final, read_final_resolved
 
     if has_final(session_dir):
-        segments = read_final(session_dir)
+        segments = read_final_resolved(session_dir)
         if segments:
             return segments, "final"
     return labels.resolve_segments(session_dir, transcript.read_best(session_dir)), "live"

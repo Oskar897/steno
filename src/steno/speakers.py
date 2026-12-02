@@ -339,6 +339,14 @@ class SessionClusterer:
         self._touched[cid] = self._clock
         return cid
 
+    def seed(self, emb: np.ndarray, dur: float) -> str:
+        """A new cluster that counts as confirmed at once: a voice the session already knows
+        (e.g. one that was taken for the wrong enrolled person), so it must not be merged away."""
+        cid = self.create(emb, dur)
+        self._speech[cid] = max(dur, self.confirm_s)
+        self._segs[cid] = set(range(-max(self.confirm_segments, 1), 0))
+        return cid
+
     def observe(
         self, emb: np.ndarray, dur: float = 0.0, segment: int | None = None
     ) -> tuple[str, float]:
@@ -542,6 +550,7 @@ class SpeakerTracker:
         )
         self._bound: dict[str, tuple[str, str]] = {}  # cluster id -> (profile id, name)
         self._part = Participants()  # the session's participant list as last read
+        self._released: set[str] = set()  # excluded people whose voice already became a cluster
         self._pools: dict[str, _Pool] = {}  # cluster id or "P:<id>" -> its windows
         self._maybe_reload(force=True)
 
@@ -561,6 +570,10 @@ class SpeakerTracker:
             if part_sig is not None:
                 part = participants.read(self.participants_dir)
         self._part = part
+        for pid in part.excluded:
+            if pid not in self._released:
+                self._released.add(pid)
+                self._release_person(pid)
         # Expected number of speakers caps the session clusters; without it the config does.
         self.clusterer.max_speakers = part.count or self.cfg.max_speakers
         if self.store is None:
@@ -579,6 +592,28 @@ class SpeakerTracker:
         self._cluster_matcher = ProfileMatcher(
             profiles, self.cfg.cluster_match_threshold, self.cfg.cluster_match_margin
         )
+
+    def _release_person(self, pid: str) -> None:
+        """The user said the voice this session took for the enrolled person ``pid`` is somebody
+        else ("Who is this?"): that voice becomes an ordinary session speaker, named after
+        whoever the user chose, so its next lines are not lost as "Speaker N". The person is no
+        longer matched (``participants.restrict``), and nothing is learnt for them."""
+        pool = self._pools.pop(PROFILE_PREFIX + pid, None)
+        if pool is None or not pool.embs or self.labels is None:
+            return
+        from steno import labels as label_layer  # the parameter ``labels`` is a SessionLabels
+
+        target = None
+        for rule in label_layer.read_rules(self.labels.path.parent):
+            if rule.get("speaker") == PROFILE_PREFIX + pid:
+                target = rule["to"]
+        if target is None:
+            return
+        cid = self.clusterer.seed(np.mean(pool.embs, axis=0), pool.seconds)
+        self._pools[cid] = pool
+        self.labels.set_cluster_name(cid, target["name"], target.get("profile_id"))
+        self._announced.add(cid)
+        log.info("The voice taken for profile %s became speaker %s (%s)", pid, cid, target["name"])
 
     # -- naming --------------------------------------------------------------------
 
@@ -890,6 +925,8 @@ class SpeakerTracker:
             if not key.startswith(PROFILE_PREFIX) or pool.seconds < cfg.auto_update_min_s:
                 continue
             pid = key[len(PROFILE_PREFIX):]
+            if pid in self._part.excluded:
+                continue  # the user said a voice taken for this person was somebody else
             kwargs = {"min_score": cfg.auto_update_min_score, "max_new": cfg.auto_update_max,
                       "dup": cfg.auto_update_dup}
             if ask:
@@ -927,6 +964,10 @@ class SpeakerTracker:
             self._offer_guest_voices()
         except Exception:
             log.exception("Could not keep the guests' voices for confirmation")
+        try:
+            self._offer_reassigned_voices()
+        except Exception:
+            log.exception("Could not keep the voices of corrected lines for confirmation")
 
     def _offer_guest_voices(self) -> None:
         """Guests that a cluster was named after: keep their voice as a pending update (encrypted,
@@ -940,3 +981,18 @@ class SpeakerTracker:
         guests = list(participants.read(session_dir).guests)
         if guests:
             ops.sync_guest_voices(session_dir, guests, cfg.auto_update_min_s)
+
+    def _offer_reassigned_voices(self) -> None:
+        """Lines the user moved to somebody during the meeting ("Who is this?"): keep the voice of
+        exactly those lines as a pending update, and take voice that was taken for the wrong
+        person out of the pending ones. Nothing is learnt until the user confirms."""
+        cfg = self.profiles_cfg
+        session_dir = self._session_dir()
+        if cfg is None or cfg.update == "off" or session_dir is None:
+            return
+        from steno import labels, ops  # lazy: ops imports this module
+
+        if not (session_dir / labels.REASSIGN_NAME).is_file():
+            return
+        ops.clean_pending(session_dir)
+        ops.sync_reassigned_voices(session_dir, cfg.auto_update_min_s)

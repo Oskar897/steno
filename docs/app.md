@@ -49,6 +49,7 @@ All JSON, all need the token header. Errors: `{"error": "..."}` with a 4xx/5xx s
 | DELETE | `/api/meetings/<id>` | deletes the session dir and Steno's files in its meeting folder for good; the folder goes only when nothing else is left in it (not while recording it or while a job runs on it) |
 | POST | `/api/sessions/<id>/jobs` `{kind}` | `finalize`, `clean`, `summary`, `todo` |
 | POST | `/api/sessions/<id>/name` `{speaker, name, save_profile?, view?}` | name a speaker (optionally into a voice profile); `view: "final"` names a final speaker (`ops.name_final_speaker`: the name goes to the live cluster overlapping its turns, the voice is learned from the window embeddings inside its turns) and queues finalize again. `GET /api/sessions/<id>` says which labels the lines carry in `speaker_space` (`final` / `live`) |
+| POST | `/api/sessions/<id>/reassign` `{seq? \| speaker?, scope?, name? \| profile?, view?}` | "Who is this?", see "Reassign speakers": `scope` `line` / `from` / `all` (default `all`), a line `seq` or (only for `all`) a `speaker` id, the target an enrolled person `profile` (id) or a `name` (a name that equals somebody in People is that person, else a guest: letters, digits, spaces and `.,'()-`), `view` `live` / `final` (default: what the page shows). 400 for bad input or when the lines already show that name, 404 for an unknown session, line or speaker (or `final` without a final transcript), 409 while a finalize job runs on the meeting. Allowed while recording. Returns `{message, name, profile, lines, stale, offer, excluded}`; sends `participants` and `names` |
 | GET/POST | `/api/settings` | read / update (partial) |
 | GET/POST/DELETE | `/api/people`, `/api/people/<id>/rename`, `/api/people/<id>` | voice profiles |
 | POST | `/api/people/enroll` `{name, seconds?, existing?}` | record the microphone (10-120 s, default 30) into a new person or add voice to an existing one; 409 while a meeting is recorded or another enrolment runs |
@@ -164,6 +165,60 @@ who has no voice profile (yet): a name only.
 - The meeting head's "+ Add" (below) uses the same menu and, under it, the same segmented count
   control ("Speakers expected").
 
+## Reassign speakers ("Who is this?")
+
+Any speaker can be corrected, during and after the meeting: an unnamed cluster, somebody the
+recognition found (`P:<id>`, also a wrong match: an English lecture by a guest teacher taken for an
+enrolled person) and the speakers of the final transcript. Code: `steno.labels` (the layer),
+`UiApp.reassign`, `ops.sync_reassigned_voices` / `clean_pending`, `openReassign` in app.js.
+
+- **UI**: click the speaker's name on a line or a speaker chip in the pinned head: a menu
+  (`openReassign`, a normal `showMenu` popover, narrow friendly). First which lines change, as a
+  radio list: "All lines of <name>" (the default from a chip and for an unnamed speaker),
+  "From this line on" (this speaker's lines from the clicked one; only offered when it differs
+  from "all"), "This line only" (the default for a named speaker clicked on a line). Then who:
+  people chosen for the meeting and its guests, names other lines of the transcript already
+  carry, the rest of People, and a "Type a name" field (Use). A person already shown on the
+  lines is disabled. Picking is the action: it sends `POST .../reassign`, shows the message as a
+  toast and rebuilds the meeting. For an unnamed live speaker or final speaker the menu also has
+  "Remember this voice now" (only with "all"): that still calls `POST .../name` and learns the
+  voice at once, as the old namer did.
+- **Where it is stored**: `reassign.json` (see [formats](formats.md)): an ordered list of
+  corrections, the last matching one wins and a later correction sees the result of an earlier
+  one, so "all lines of Bob" after fixing one line leaves that line alone. Nothing biometric,
+  no voice profile changes. `labels.resolve_segments` (live) and `labels.resolve_final` (final;
+  `finalize.read_final_resolved`) apply it last, so the page, `steno show`, summary, to-do and
+  clean-up (`llm.load_source_transcript`), `transcript.md`, `final.md`, `clean.md` and the meeting
+  folder copy all show the corrected names (`ops.regenerate_markdown_files` + `projects.sync`
+  run after each change). Summary and to-do text already made keep the old name: the response
+  lists them in `stale` and the toast says to make them again. `final.jsonl` itself is never
+  rewritten by a correction.
+  - Live view: `line` is a correction for that line's time span; `from` and `all` are a
+    correction for the speaker id (with a start time), so lines that are still being recorded and
+    lines of later finalize runs follow it.
+  - Final view: final ids are renumbered by every finalize, so `from` / `all` become one
+    correction per final line (matched by time span and the final speaker it was made for). They
+    also move the live lines they cover (a line moves when the span covers more than half of it).
+- **A wrong match is let go** (`from` / `all` away from `P:<id>`): the person goes into
+  `participants.json` `excluded`: live matching and finalize skip them (`participants.restrict`),
+  `SpeakerTracker` learns nothing for them at the end, and the voice the session had collected as
+  that person becomes an ordinary session speaker named after the chosen name
+  (`SpeakerTracker._release_person`, so its next lines are not "Speaker N"). Putting the person
+  back with "+ Add" matches them again. A single line (`line`) leaves matching alone but drops the
+  windows of that line from the person's pending samples (`ops.clean_pending`). The chosen
+  person or guest joins the meeting's list only when it has one (an empty list means everybody).
+- **Finalize again**: `finalize.live_names` counts every corrected live line as a name set by
+  hand, so the final speaker that covers it carries the name (locked) even though finalize
+  re-clusters; corrections made in the final view are kept by time and re-applied to the new
+  final lines. If the new clustering cuts a speaker differently, a final line that is covered by
+  less than half of a correction keeps the label finalize gave it.
+- **Voice learning stays opt-in**: after the meeting (and at the end of a recording,
+  `SpeakerTracker._offer_reassigned_voices`) the window embeddings of exactly the corrected lines
+  become a pending update: a new name or guest is "Save voice for <Name>", an enrolled person is
+  "Add these samples to <Name>" (both guest-style entries, switched off, nothing is applied
+  without the user's choice; too little speech means no offer, `offer` is null). With
+  `[profiles] update = "off"` there is no offer.
+
 ## Voice profile update (confirmed after the meeting)
 
 `src/steno/profile_updates.py`, files in [formats](formats.md) (`profile-updates.bin` encrypted,
@@ -182,8 +237,8 @@ There is no switch in Settings: it is `config.toml` only.
   "n samples · duration", and Update (applies the switched-on people, discards the rest) / Skip
   (discards all). It disappears once nothing is pending.
 - Guests of the meeting that a speaker was named after (see "Participants") are listed too, as
-  "Save voice for <Name> (new person) · n samples · duration", or "Add to existing <Name>" when a
-  profile of that name exists by now. They start switched off: a new person is only saved if the
+  "Save voice for <Name> (new person) · n samples · duration", or "Add these samples to <Name>" when
+  a profile of that name exists by now. They start switched off: a new person is only saved if the
   user switches them on. With too little speech (below `[profiles] auto_update_min_s`, or fewer
   than 3 clear windows) the row is disabled and says why (`reason`); it can only be skipped. The
   candidates are the window embeddings of that speaker (`ops.cluster_voice`, or the turns of the
@@ -381,9 +436,9 @@ something; steps without a visible control are plain cards.
   speaker, grouped by the name the lines show and ordered by first appearance, so the dot colour is
   the same `speakerColor` as the transcript rows. Text "Name · lines" (unnamed: "Speaker 3 · 5").
   Counts come from `m.detail.segments`, so they follow `appendSegment` live and every rebuild
-  (`refreshMeeting` after finalize or a rename). A chip opens the same namer as the name in the
-  transcript (`openNamer`, form shown under the chips); it is only a button when a line of that
-  speaker can be named (`canName`), else a plain label. Chips that do not fit are folded into a
+  (`refreshMeeting` after finalize or a rename). A chip opens the same "Who is this?" menu as the
+  name in the transcript (`openReassign`, default scope "all"); every named speaker is a button
+  (`canReassign`). Chips that do not fit are folded into a
   "+N" chip (one line when the row is narrower than 520 px, else two) that expands to all and then
   reads "Less"; measured by a `ResizeObserver` on the row.
   The row has two parts: `.mp-chips` (the folding chips) and `.mp-fixed` (never folded). Beyond
@@ -397,10 +452,10 @@ something; steps without a visible control are plain cards.
   people already recognised in the meeting (done by the server, `_recognised_people`), otherwise
   they would stop matching. Guests that no speaker carries the name of yet are dashed waiting chips
   with a "guest" tag and an x; once a speaker is named after them the chip is that speaker's. The
-  row shows while recording even before the first line. The namer (`openNamer`) offers the
-  expected-but-silent people and the unassigned guests as quick picks ("Is it ..."); typing or
-  picking an existing person's name switches the box to "Add voice to <name>" and ticks it, picking
-  a guest leaves it off (the voice can be saved after the meeting).
+  row shows while recording even before the first line. The "Who is this?" menu (`openReassign`)
+  lists the people and guests chosen for the meeting first, then names already on other lines, then
+  the rest of People; a typed name that equals somebody in People is that person, any other name is
+  a guest (the voice can be saved after the meeting, see "Reassign speakers").
 - Settings has an X (top right, `#settings-close`) and Esc closes it (in a text field the first
   Esc only leaves the field); both go back to where it was opened from (`S.back`: the project and
   meeting with the scroll position, or the People list).
@@ -440,7 +495,7 @@ something; steps without a visible control are plain cards.
 
 ## Testing
 
-`tests/test_ui.py` (server, API, recorder with a fake engine, participants API), `tests/test_participants.py`, `tests/test_guests.py` (guests: live assignment, pending voices, API) and `tests/test_speakers.py` (participant list in live matching, finalize), `tests/test_projects.py` (meeting folders, moves between subfolders/projects/inbox, `folder_to_open`),
+`tests/test_ui.py` (server, API, recorder with a fake engine, participants API), `tests/test_reassign.py` (the correction layer, `reassign` API for live and final transcripts, offered voices, releasing a wrong match in the tracker), `tests/test_participants.py`, `tests/test_guests.py` (guests: live assignment, pending voices, API) and `tests/test_speakers.py` (participant list in live matching, finalize), `tests/test_projects.py` (meeting folders, moves between subfolders/projects/inbox, `folder_to_open`),
 `tests/test_settings.py` (also `onboarded`), `tests/test_shortcuts.py`, `tests/test_ai_status.py` (Claude status, login, readable CLI errors, automatic title). For a manual run against an empty data
 dir: set `STENO_DATA_DIR` to a temp folder (link its `models/` to the real models folder) and
 start `steno ui --no-browser` or `steno app`.

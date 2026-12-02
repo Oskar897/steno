@@ -2269,7 +2269,7 @@ function syncEmptyNote(m) {
 
 /* Chips of the shown transcript: speakers in order of first appearance (so colours match the lines), then
    expected people who have not spoken. [{kind: "speaker" | "waiting", key, name, count, seg, unknown, pid, guest}].
-   `seg` is a line to name from (the first one that can be named), else null. `unknown`: not named yet
+   `seg` is a line to correct from (the speaker's first one), else null. `unknown`: not named yet
    ("Speaker 3"). `pid`: the voice profile id when known. `guest`: a waiting guest (a name without a voice
    profile, no speaker has been given the name yet). Lines are grouped by the name they show, like the
    colours. Lines without a name are left out. */
@@ -2286,7 +2286,7 @@ function peopleOf(m) {
       speakerColor(m, name);
     }
     p.count += 1;
-    if (!p.seg && canName(m, seg)) p.seg = seg;
+    if (!p.seg && canReassign(seg)) p.seg = seg;
     if (!p.pid && /^P:[0-9a-f]{8}$/.test(seg.speaker_id || "")) p.pid = seg.speaker_id.slice(2);
   }
   const list = [...by.values()];
@@ -2320,9 +2320,9 @@ function personChip(m, p) {
     h("button", { class: "pc-x", type: "button", title: `Take ${p.name} out of this meeting`, "aria-label": `Remove ${p.name}`,
       onclick: () => guarded(() => changePeople(m, gone)) }, icon("x")));
   } else if (p.seg) {
-    chip = h("button", { class: "pchip nameable" + (p.unknown ? " unknown" : ""), type: "button",
-      title: p.unknown ? `${p.name} is not named yet (${lines}). Click to say who this is` : `${p.name}: ${lines}. Click to rename` }, ...kids);
-    chip.addEventListener("click", () => openNamer(m, m.peopleEl, p.seg));
+    chip = h("button", { class: "pchip nameable" + (p.unknown ? " unknown" : ""), type: "button", "aria-haspopup": "menu",
+      title: p.unknown ? `${p.name} is not named yet (${lines}). Click to say who this is` : `${p.name}: ${lines}. Click to change who this is` }, ...kids);
+    chip.addEventListener("click", () => guarded(() => openReassign(m, chip, p.seg, "all")));
   } else {
     chip = h("span", { class: "pchip" + (p.unknown ? " unknown" : ""), title: `${p.name}: ${lines}` }, ...kids);
   }
@@ -2402,6 +2402,9 @@ function fitPeople(m) {
   }
 }
 
+// anybody with a name can be corrected: an unnamed cluster, a person the recognition found, a final speaker
+const canReassign = (seg) => !!String(seg.speaker || "").trim();
+// an unnamed live cluster (or final speaker): the only kind whose voice can be remembered right away, as before
 function canName(m, seg) {
   const n = clusterNo(seg.speaker_id);
   if (n === null) return false;
@@ -2413,10 +2416,11 @@ function segRow(m, seg, prev) {
   const first = !prev || prev.speaker !== seg.speaker || prev.speaker_id !== seg.speaker_id;
   const n = clusterNo(seg.speaker_id);
   const unknown = n !== null && seg.speaker === `Speaker ${n}`;
-  const nameable = first && canName(m, seg);
+  const nameable = first && canReassign(seg);
   const who = first && seg.speaker ? h("button", {
     class: "who" + (unknown ? " unknown" : "") + (nameable ? " nameable" : ""), type: "button",
-    title: nameable ? "Name this speaker" : null }, seg.speaker,
+    title: nameable ? (unknown ? "Who is this?" : `${seg.speaker}: click to change who this is`) : null,
+    "aria-haspopup": nameable ? "menu" : null }, seg.speaker,
     // a live guess that may still change (text stays the same colour: the words are not in doubt)
     seg.provisional && !unknown ? h("span", { class: "unsure", title: "Speaker not certain yet: it can change after the meeting", text: "?" }) : null,
     unknown && nameable ? h("span", { class: "q", text: "Name?" }) : null) : null;
@@ -2429,7 +2433,7 @@ function segRow(m, seg, prev) {
       h("div", { class: "seg-head" }, who, h("time", { class: "time", text: clock(seg.t_start) })));
   }
   row.append(p);
-  if (who && nameable) who.addEventListener("click", () => openNamer(m, row, seg));
+  if (who && nameable) who.addEventListener("click", () => guarded(() => openReassign(m, who, seg)));
   m.rows.set(seg.seq, p);
   return row;
 }
@@ -2584,10 +2588,10 @@ function renderUpdates(m) {
   // People who were recognised start switched on. A guest is a new person: saved only if you switch it on, and
   // not at all (a reason is shown) when there is too little speech to learn from.
   const checks = list.map((u) => h("input", { class: "switch", type: "checkbox", checked: !u.guest, disabled: !!u.reason,
-    "aria-label": u.guest ? `Save the voice of ${u.name}, a new person` : `Learn ${u.name}'s voice from this meeting` }));
+    "aria-label": u.guest ? (u.existing ? `Add these samples to ${u.existing}` : `Save the voice of ${u.name}, a new person`) : `Learn ${u.name}'s voice from this meeting` }));
   const sub = (u) => `${u.samples} sample${u.samples === 1 ? "" : "s"} · ${speechLength(u.seconds)}`;
   const rows = list.map((u, i) => h("label", { class: "vu-row" + (u.reason ? " off" : ""), title: u.reason || null }, checks[i],
-    h("span", { class: "vu-name" }, !u.guest ? u.name : u.existing ? `Add to existing ${u.existing}` : `Save voice for ${u.name} `,
+    h("span", { class: "vu-name" }, !u.guest ? u.name : u.existing ? `Add these samples to ${u.existing}` : `Save voice for ${u.name} `,
       u.guest && !u.existing ? h("span", { class: "vu-new", text: "(new person)" }) : null),
     h("span", { class: "vu-sub", text: sub(u) })));
   const update = h("button", { class: "btn small primary", type: "button", text: "Update" });
@@ -3077,8 +3081,8 @@ function addMenuItems(part, act, extra = []) {
   items.push("-", { header: "New person (no voice sample yet)" }, { node: newPersonForm(act) }, ...extra);
   return items;
 }
-function newPersonForm(act) {
-  const input = h("input", { class: "text", type: "text", maxlength: String(60), placeholder: "Name", "aria-label": "Name of the new person", autocomplete: "off" });
+function newPersonForm(act, button = "Add", placeholder = "Name") {
+  const input = h("input", { class: "text", type: "text", maxlength: String(60), placeholder, "aria-label": placeholder, autocomplete: "off" });
   return h("form", { class: "mnew", onsubmit: (ev) => {
     ev.preventDefault();
     const name = input.value.replace(/\s+/g, " ").trim();
@@ -3086,7 +3090,7 @@ function newPersonForm(act) {
     closeMenu();
     const known = S.people.find((p) => sameName(p.name, name));  // already in People: that is the person, not a guest
     if (known) act.person(known.id); else act.guest(name);
-  } }, input, h("button", { class: "btn small primary", type: "submit", text: "Add" }));
+  } }, input, h("button", { class: "btn small primary", type: "submit", text: button }));
 }
 function showAddMenu(anchor, build) {
   showMenu(anchor, build);
@@ -3228,52 +3232,76 @@ function addPersonMenu(m) {
     { node: countControl(part.count || null, (n) => guarded(() => changePeople(m, { count: n }))) }]);
 }
 
-// ---------------------------------------------------------------- naming speakers
+// ---------------------------------------------------------------- who is this? (reassign speakers)
 
-async function openNamer(m, row, seg) {
-  document.querySelectorAll(".namer").forEach((n) => n.remove());
-  const n = clusterNo(seg.speaker_id);
-  const input = h("input", { class: "text", type: "text", list: "people-names", maxlength: "80", placeholder: `Name for Speaker ${n}`, "aria-label": "Speaker name", autocomplete: "off" });
-  const save = h("input", { type: "checkbox" });
-  const saveText = h("span", { text: "Remember voice" });
-  let touched = false;  // the user decided about the box: stop choosing for them
-  // An existing person: the voice is added to their profile (Remember voice), the name stays spelled as theirs.
-  const sync = () => {
-    const match = S.people.find((p) => sameName(p.name, input.value));
-    saveText.textContent = match ? `Add voice to ${match.name}` : "Remember voice";
-    if (match && !touched) save.checked = true;
+/* Click a speaker's name on a line, or a speaker chip: a menu says who this really is. The scope picks which lines
+   change: all lines of that speaker (the default from a chip, and for an unnamed speaker), this speaker's lines from
+   the clicked line on, or only that line. Then a person from People, somebody in this meeting, or a typed name.
+   Works while recording and afterwards, on the live and the final transcript (POST .../reassign: the lines are
+   labelled differently for this meeting only, no voice profile changes; a voice is offered after the meeting).
+   For an unnamed speaker "Remember this voice now" still names it the old way and learns the voice at once. */
+async function openReassign(m, anchor, seg, firstScope) {
+  await ensurePeople();
+  const name = String(seg.speaker).trim(), key = name.toLowerCase();
+  const group = m.detail.segments.filter((s) => String(s.speaker || "").trim().toLowerCase() === key);
+  const later = group.filter((s) => s.t_start >= seg.t_start).length;
+  const unknown = clusterNo(seg.speaker_id) !== null && name === `Speaker ${clusterNo(seg.speaker_id)}`;
+  const rememberable = canName(m, seg);
+  let scope = firstScope || (unknown ? "all" : "line");
+  const plural = (n) => `${n} line${n === 1 ? "" : "s"}`;
+  const options = [["all", `All lines of ${name}`, plural(group.length)]];
+  if (later < group.length && later > 1) options.push(["from", "From this line on", plural(later)]);
+  options.push(["line", "This line only", ""]);
+  if (!options.some((o) => o[0] === scope)) scope = "all";
+  const remember = h("input", { type: "checkbox" });
+  const rememberRow = h("label", { class: "ra-rem", title: "Also store a voice profile on this computer so future meetings recognise this person. Without it the voice can be saved after the meeting." },
+    remember, h("span", { text: "Remember this voice now" }));
+  const syncRemember = () => { rememberRow.hidden = !(rememberable && scope === "all"); };
+  const radios = h("div", { class: "ra-scope", role: "radiogroup", "aria-label": "Which lines" }, ...options.map(([value, label, sub]) => {
+    const input = h("input", { type: "radio", name: "ra-scope", value, checked: scope === value });
+    input.addEventListener("change", () => { scope = value; syncRemember(); });
+    return h("label", null, input, h("span", { class: "ra-t", text: label }), sub ? h("small", { text: sub }) : null);
+  }));
+  syncRemember();
+
+  const send = async (target) => {
+    let res;
+    if (remember.checked && rememberable && scope === "all") {  // as before: name the speaker and learn the voice
+      const who = target.name || (personById(target.profile) || {}).name;
+      const body = { speaker: seg.speaker_id, name: who, save_profile: true };
+      if (m.detail.speaker_space === "final") body.view = "final";
+      res = await guarded(() => api("POST", `/api/sessions/${enc(m.info.session)}/name`, body));
+    } else {
+      const body = { scope, view: m.detail.speaker_space === "final" ? "final" : "live", ...target };
+      if (scope === "all" && seg.speaker_id) body.speaker = seg.speaker_id; else body.seq = seg.seq;
+      res = await guarded(() => api("POST", `/api/sessions/${enc(m.info.session)}/reassign`, body));
+    }
+    if (res) { toast(res.message || "Done"); await guarded(() => refreshMeeting(m.info.session)); }
   };
-  input.addEventListener("input", sync);
-  save.addEventListener("change", () => { touched = true; });
-  // people and guests chosen for this meeting who have not been heard yet: one click puts their name in.
-  // A guest has no profile: the name is only a label (the box stays off; their voice can be saved after the meeting).
-  const waiting = peopleOf(m).filter((p) => p.kind === "waiting");
-  const picks = waiting.length ? h("div", { class: "namer-pick" }, h("span", { class: "np-l", text: "Is it" }),
-    ...waiting.map((p) => h("button", { class: "pchip pick" + (p.guest ? " guest" : ""), type: "button",
-      title: p.guest ? `Name this speaker ${p.name} (a guest: no voice profile; you can save the voice after the meeting)` : `Name this speaker ${p.name} and add the voice to their profile`,
-      onclick: () => { input.value = p.name; touched = !!p.guest; save.checked = false; sync(); input.focus(); } },
-    h("span", { class: "pc-name", text: p.name }), p.guest ? h("span", { class: "pc-tag", text: "guest" }) : null))) : null;
-  const form = h("form", { class: "namer", onsubmit: async (ev) => {
-    ev.preventDefault();
-    const name = input.value.trim();
-    if (!name) return;
-    const body = { speaker: seg.speaker_id, name, save_profile: save.checked };
-    if (m.detail.speaker_space === "final") body.view = "final";  // finalize runs again afterwards
-    const res = await guarded(() => api("POST", `/api/sessions/${encodeURIComponent(m.info.session)}/name`, body));
-    if (res) { toast(res.message || "Speaker named"); await guarded(() => refreshMeeting(m.info.session)); }
-  } }, input, picks,
-  h("label", { title: "Store a voice profile on this computer so future meetings recognise this person. An existing person gets this voice added." }, save, saveText),
-  h("button", { class: "btn small primary", type: "submit", text: "Save" }),
-  h("button", { class: "btn small ghost", type: "button", text: "Cancel", onclick: () => form.remove() }));
-  row.after(form);
-  input.focus();
-  input.addEventListener("keydown", (ev) => { if (ev.key === "Escape") form.remove(); });
-  try {
-    const d = await api("GET", "/api/people");
-    S.people = d.people; peopleStamp = Date.now();
-    $("people-names").replaceChildren(...d.people.map((p) => h("option", { value: p.name })));
-    sync();
-  } catch (e) { /* suggestions are optional */ }
+  const part = m.detail.participants || { profiles: [], guests: [] };
+  const mine = [
+    ...part.profiles.map((id) => personById(id)).filter(Boolean).map((p) => ({ id: p.id, name: p.name })),
+    ...(part.guests || []).filter((g) => !S.people.some((p) => sameName(p.name, g))).map((g) => ({ name: g, guest: true }))];
+  const others = S.people.filter((p) => !mine.some((x) => x.id === p.id));
+  // names other lines of this transcript already carry (a speaker named earlier, a corrected line): one click joins them
+  const used = (n) => mine.some((x) => sameName(x.name, n)) || others.some((x) => sameName(x.name, n));
+  const seen = [...new Set(m.detail.segments.map((s) => String(s.speaker || "").trim()))]
+    .filter((n) => n && !sameName(n, name) && !used(n) && !/^(speaker \d+|unknown)$/i.test(n)).map((n) => ({ name: n, guest: true, seen: true }));
+  const item = (p) => ({ label: p.name, sub: p.seen ? "on another line" : p.guest ? "guest in this meeting" : null, icon: p.guest ? "plus" : "mic",
+    disabled: sameName(p.name, name), title: sameName(p.name, name) ? "Already shown as this" : null,
+    onclick: () => guarded(() => send(p.id ? { profile: p.id } : { name: p.name })) });
+  showMenu(anchor, () => [
+    { header: unknown ? "Who is this?" : `Who is ${name}, really?` },
+    { node: radios },
+    ...(mine.length ? ["-", { header: "In this meeting" }, ...mine.map(item)] : []),
+    ...(seen.length ? ["-", { header: "Already in this transcript" }, ...seen.map(item)] : []),
+    ...(others.length ? ["-", { header: "People" }, ...others.map(item)] : []),
+    "-", { header: "Someone else" },
+    { node: newPersonForm({ person: (id) => guarded(() => send({ profile: id })), guest: (n) => guarded(() => send({ name: n })) }, "Use", "Type a name") },
+    { node: rememberRow },
+  ]);
+  const field = openMenu && openMenu.el.querySelector(".mnew input");
+  if (field && !mine.length && !others.length && !seen.length) field.focus({ preventScroll: true });
 }
 
 // ---------------------------------------------------------------- scrolling

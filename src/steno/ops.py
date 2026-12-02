@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from steno import labels as lab
-from steno import profile_updates, transcript
+from steno import participants, profile_updates, transcript
 from steno.cluster import cluster_embeddings
 from steno.config import SpeakersConfig
 from steno.profile_updates import Pending, guest_id
@@ -314,7 +314,12 @@ def cluster_voice(session_dir: Path, cluster: str) -> tuple[np.ndarray, float]:
     session_dir = Path(session_dir)
     segments = transcript.read_segments(session_dir)
     ids = lab.effective_speaker_ids(session_dir, segments)
-    members = [s for s in segments if ids.get(s.seq) == cluster]
+    return _voice_of(session_dir, [s for s in segments if ids.get(s.seq) == cluster])
+
+
+def _voice_of(session_dir: Path, members: list[transcript.Segment]) -> tuple[np.ndarray, float]:
+    """Window embeddings (else per-line embeddings) inside the live lines ``members`` and the
+    seconds of speech they hold."""
     seconds = float(sum(max(0.0, s.t_end - s.t_start) for s in members))
     windows = SessionWindows.load(session_dir)
     if windows is not None and len(windows) and members:
@@ -372,6 +377,83 @@ def guest_voice_of_final(
     turns = [s for s in fz.read_final(Path(session_dir)) if s.speaker_id == final_id]
     seconds = float(sum(max(0.0, t.t_end - t.t_start) for t in turns))
     return guest_candidate(name, _turn_windows(Path(session_dir), turns), seconds, min_s)
+
+
+# --------------------------------------------------------------------------- reassign
+
+
+def reassigned_voice(session_dir: Path, key: str) -> tuple[np.ndarray, float]:
+    """Voice windows and speech seconds of the live lines the user moved to the target ``key``
+    (``labels.target_id``): only those lines, not the rest of the speaker they came from."""
+    session_dir = Path(session_dir)
+    moved = lab.reassigned_lines(session_dir, transcript.read_segments(session_dir))
+    return _voice_of(session_dir, [seg for seg, _, hit in moved if lab.target_id(hit) == key])
+
+
+def sync_reassigned_voices(
+    session_dir: Path, min_s: float = GUEST_MIN_SPEECH_S, *, only: set[str] | None = None
+) -> list[str]:
+    """Keep, for everybody the user moved lines to (``reassign.json``), the voice of exactly those
+    lines as a pending update (encrypted, nothing is learnt until the user confirms). A new name
+    or guest becomes "Save voice for <Name>", an enrolled person "Add these samples to <Name>"
+    (both are guest-style entries: applying creates the profile or extends the one of that name).
+    ``only``: target ids to refresh. A target that has no usable voice any more loses its entry.
+    Returns the names stored."""
+    session_dir = Path(session_dir)
+    data = lab.SessionLabels(session_dir).load()
+    stored: list[str] = []
+    for key, to in lab.reassign_targets(session_dir).items():
+        if only is not None and key not in only:
+            continue
+        name = lab._target_name(data, to)
+        vectors, seconds = reassigned_voice(session_dir, key)
+        item = guest_candidate(name, vectors, seconds, min_s)
+        if item is not None and not item.reason:
+            profile_updates.put_guest(session_dir, item)
+            stored.append(name)
+        elif not named_guest_clusters(session_dir, [name]):  # a cluster named so keeps its own
+            profile_updates.discard(session_dir, {guest_id(name)})
+    return stored
+
+
+def clean_pending(session_dir: Path) -> None:
+    """Take voice that the recognition took for the wrong person out of the pending updates:
+    everything of a person the meeting excludes, and the windows of lines that were moved from
+    them to somebody else."""
+    session_dir = Path(session_dir)
+    profile_updates.discard_people(session_dir, set(participants.read(session_dir).excluded))
+    pending = {i.profile_id for i in profile_updates.load(session_dir) if not i.guest}
+    if not pending:
+        return
+    moved = lab.reassigned_lines(session_dir, transcript.read_segments(session_dir))
+    for pid in pending:
+        lost = [seg for seg, base, hit in moved
+                if base == lab.PROFILE_PREFIX + pid and lab.target_id(hit) != base]
+        if lost:
+            vectors, _ = _voice_of(session_dir, lost)
+            profile_updates.discard_matching(session_dir, pid, vectors)
+
+
+def regenerate_markdown_files(session_dir: Path) -> None:
+    """Rewrite ``transcript.md``, ``final.md`` and ``clean.md`` with the current names (a
+    locked file, e.g. while recording, is skipped)."""
+    from steno import clean as cl
+    from steno import finalize as fz
+    from steno import llm
+
+    session_dir = Path(session_dir)
+    lab.regenerate_markdown(session_dir)
+    try:
+        if fz.has_final(session_dir):
+            fz.write_final_markdown(session_dir)
+        source, _ = llm.load_source_transcript(session_dir)
+        cleaned = cl.clean_overlay(session_dir, source) if source else None
+        if cleaned is not None:
+            transcript.atomic_write_text(
+                session_dir / cl.CLEAN_MARKDOWN_NAME,
+                "".join(transcript.format_line(s) + "\n\n" for s in cleaned))
+    except PermissionError:
+        pass
 
 
 # --------------------------------------------------------------------------- refine
