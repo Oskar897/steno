@@ -373,17 +373,41 @@ class UiApp:
 
     def _participants_from(self, body: dict[str, Any]) -> participants.Participants | None:
         """``participants`` (profile ids that exist), ``guests`` (names of people without a voice
-        profile) and ``speakers`` of a record/start body."""
+        profile), ``speakers`` and ``sources`` (one person per audio stream, as for the
+        participants API) of a record/start body."""
         ids = body.get("participants")
         count = body.get("speakers")
         guests = body.get("guests")
-        if ids is None and count is None and guests is None:
+        sources = body.get("sources")
+        if ids is None and count is None and guests is None and sources is None:
             return None
         ids = self._id_list(ids, "participants") if ids is not None else []
         count = self._speaker_count(count) if count is not None else None
         names = self._guest_list(guests) if guests is not None else []
         self._known_people(ids)
-        return participants.Participants(tuple(ids), count, tuple(names))
+        pins = self._start_pins(sources) if sources is not None else {}
+        for to in pins.values():  # the pinned person is in the meeting too
+            pid = to.get("profile_id")
+            if pid and pid not in ids:
+                ids.append(pid)
+            elif not pid and not any(participants.same_name(g, to["name"]) for g in names):
+                names.append(to["name"])
+        return participants.Participants(tuple(ids), count, tuple(names),
+                                         sources=tuple(pins.items()))
+
+    def _start_pins(self, value: Any) -> dict[str, dict[str, Any]]:
+        if not isinstance(value, dict):
+            raise ApiError(400, "sources must be an object: source -> person")
+        out: dict[str, dict[str, Any]] = {}
+        for src, who in value.items():
+            if src not in ("mic", "loopback"):
+                raise ApiError(400, f"no such audio source: {src}")
+            if who is None:
+                continue
+            if not isinstance(who, dict):
+                raise ApiError(400, "a source's person is {profile: id} or {name: name}")
+            out[src] = self._reassign_target(who)
+        return out
 
     def _guest_name(self, value: Any) -> str:
         """A guest's name, cleaned; 400 when it is not usable or already belongs to a person in

@@ -246,7 +246,8 @@ class Recorder:
             engine.sources = [_TappedSource(s, self._on_chunk, lambda: self.paused)
                               for s in engine.sources]
             if self._participants is not None and (
-                    self._participants.restricts or self._participants.count):
+                    self._participants.restricts or self._participants.count
+                    or self._participants.sources):
                 engine.participants = self._participants
             self._engine = engine  # segment callbacks need it from the first line on
             self._unsubscribe = engine.subscribe(self._on_segment)

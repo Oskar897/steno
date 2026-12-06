@@ -110,3 +110,24 @@ def test_participants_api_sets_and_clears_a_source(make_ui):
     assert c.post(f"/api/sessions/{sid}/participants", {"sources": {"mic": "Erin"}})[0] == 400
     code, res = c.post(f"/api/sessions/{sid}/participants", {"sources": {"loopback": None}})
     assert code == 200 and "sources" not in res["participants"]
+
+
+def test_record_start_writes_the_sources_and_adds_the_people(make_ui):
+    from .test_ui import burst_audio, fake_engine_factory, wait_for
+
+    _, c = make_ui(engine_factory=fake_engine_factory(burst_audio()))
+    dana = fake_person("Dana", 2)
+    for bad in ({"usb": {"name": "Erin"}}, {"mic": "Erin"}, ["mic"]):
+        assert c.post("/api/record/start", {"mic": True, "loopback": False,
+                                            "sources": bad})[0] == 400
+    status, _ = c.post("/api/record/start", {
+        "mic": True, "loopback": False,
+        "sources": {"mic": {"name": "Erin"}, "loopback": {"profile": dana.id}}})
+    assert status == 200
+    sid = wait_for(lambda: c.get("/api/status")[1]["recorder"]["session"])
+    part = c.get(f"/api/sessions/{sid}/participants")[1]["participants"]
+    assert part["sources"] == {"mic": {"name": "Erin"},
+                               "loopback": {"name": "Dana", "profile_id": dana.id}}
+    assert part["profiles"] == [dana.id] and part["guests"] == ["Erin"]
+    c.post("/api/record/stop")
+    wait_for(lambda: c.get("/api/status")[1]["recorder"]["state"] == "idle")

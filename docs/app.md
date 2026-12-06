@@ -123,7 +123,9 @@ who has no voice profile (yet): a name only.
 
 - **One person per source** (`sources` in `participants.json`): a stream that holds only one
   person, e.g. a two-person call where the microphone is only the user and the system audio only
-  the other side. Set in the meeting's `+ Add` menu ("One person per source": one select per
+  the other side. Set before recording in the dock row's `+ Add` menu (remembered per subfolder
+  with the people, sent as `sources` in `/api/record/start`; the pinned person joins the list and
+  their chip carries a "mic" / "system" tag), or in the meeting's `+ Add` menu ("One person per source": one select per
   stream, "Anyone" = recognise voices as usual) or from "Who is this?" with the scope
   "Everyone on <source>". `POST /api/sessions/<id>/participants` `{sources: {loopback: {profile}
   | {name} | null}}`. The label layer (`labels._RuleIndex`) shows every line of that stream as

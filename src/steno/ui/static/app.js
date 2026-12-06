@@ -1915,6 +1915,8 @@ async function startRecording() {
   if (chosen.ids.length) body.participants = chosen.ids;
   if (chosen.guests.length) body.guests = chosen.guests;
   if (chosen.n) body.speakers = chosen.n;
+  const pins = Object.fromEntries(Object.entries(chosen.pins || {}).filter(([src]) => (src === "mic" ? S.opts.mic : S.opts.loop)));
+  if (Object.keys(pins).length) body.sources = apiPins(pins);
   const type = S.sel !== "inbox" ? recType(S.sel) : "";
   if (type) body.type = type;
   const title = $("rec-title").value.trim();
@@ -3121,6 +3123,9 @@ function showAddMenu(anchor, build) {
 
 // ---- the dock row: before recording (remembered per subfolder) and during it (the running meeting)
 
+// audio sources a meeting can pin to one person (participants.json `sources`)
+const SOURCE_NAMES = { mic: "Microphone", loopback: "System audio" };
+const sourceName = (src) => SOURCE_NAMES[src] || src;
 const recWhoKey = () => `steno-ppl-${S.sel}-${S.sel === "inbox" ? "" : recType(S.sel)}`;
 function recWho() {
   let v = null;
@@ -3128,14 +3133,22 @@ function recWho() {
   const ids = v && Array.isArray(v.p) ? v.p.filter((x) => typeof x === "string") : [];
   const guests = v && Array.isArray(v.g) ? v.g.filter((x) => typeof x === "string") : [];
   const n = v && Number.isInteger(v.n) && v.n >= 1 && v.n <= MAX_SPEAKERS ? v.n : null;
-  if (!peopleStamp) return { ids, guests, n };
+  const pins = {};  // one person per source: {mic | loopback: {name, profile_id?}}
+  for (const [src, t] of Object.entries(v && v.s && typeof v.s === "object" ? v.s : {}))
+    if (SOURCE_NAMES[src] && t && typeof t.name === "string") pins[src] = t.profile_id ? { name: t.name, profile_id: String(t.profile_id) } : { name: t.name };
+  if (!peopleStamp) return { ids, guests, n, pins };
   // a guest whose name is in People by now (their voice was saved) is that person, not a guest
   const same = (g) => S.people.find((p) => sameName(p.name, g));
   const known = [...new Set([...ids, ...guests.map((g) => (same(g) || {}).id).filter(Boolean)])].filter((id) => personById(id));
-  return { ids: known, guests: guests.filter((g) => !same(g)), n };
+  for (const [src, t] of Object.entries(pins)) {  // a pinned person deleted since: anybody again
+    if (t.profile_id && !personById(t.profile_id)) delete pins[src];
+    else if (!t.profile_id && same(t.name)) pins[src] = { name: same(t.name).name, profile_id: same(t.name).id };
+  }
+  return { ids: known, guests: guests.filter((g) => !same(g)), n, pins };
 }
-function setRecWho(ids, guests, n) {
-  remember(recWhoKey(), ids.length || guests.length || n ? JSON.stringify({ p: ids, g: guests, n }) : null);
+function setRecWho(ids, guests, n, pins = {}) {
+  const any = ids.length || guests.length || n || Object.keys(pins).length;
+  remember(recWhoKey(), any ? JSON.stringify({ p: ids, g: guests, n, s: pins }) : null);
 }
 
 /* What the dock row shows: the running meeting's participants while recording (fetched, kept in S.live), else the
@@ -3145,10 +3158,12 @@ function whoState() {
   if ((st === "recording" || st === "stopping") && r.session) {
     const part = S.live && S.live.session === r.session ? S.live.part : null;
     return { live: true, session: r.session, ready: !!part, disabled: st !== "recording",
-      ids: part ? part.profiles : [], guests: part ? (part.guests || []) : [], n: part ? part.count : null };
+      ids: part ? part.profiles : [], guests: part ? (part.guests || []) : [], n: part ? part.count : null,
+      pins: part ? (part.sources || {}) : {}, srcs: r.sources || ["mic", "loopback"] };
   }
   const c = recWho();
-  return { live: false, ready: true, disabled: st === "starting", ids: c.ids, guests: c.guests, n: c.n };
+  const srcs = [S.opts.mic && "mic", S.opts.loop && "loopback"].filter(Boolean);
+  return { live: false, ready: true, disabled: st === "starting", ids: c.ids, guests: c.guests, n: c.n, pins: c.pins, srcs };
 }
 
 const WHO = { ctl: null, chips: null, key: "", asked: null, waiting: false };
@@ -3176,10 +3191,18 @@ async function whoChange(patch) {
     if (patch.add_guest && !guests.some((g) => sameName(g, patch.add_guest))) guests = [...guests, patch.add_guest];
     if (patch.remove_guest) guests = guests.filter((g) => !sameName(g, patch.remove_guest));
     if ("count" in patch) n = patch.count;
-    setRecWho(ids, guests, n);
+    const pins = { ...cur.pins };
+    for (const [src, t] of Object.entries(patch.sources || {})) {
+      if (!t) { delete pins[src]; continue; }
+      pins[src] = t;  // the pinned person is in the meeting too
+      if (t.profile_id && !ids.includes(t.profile_id)) ids = [...ids, t.profile_id];
+      if (!t.profile_id && !guests.some((g) => sameName(g, t.name))) guests = [...guests, t.name];
+    }
+    setRecWho(ids, guests, n, pins);
     renderWho();
     return;
   }
+  if (patch.sources) patch = { ...patch, sources: apiPins(patch.sources) };
   const res = await guarded(() => api("POST", `/api/sessions/${enc(st.session)}/participants`, patch));
   if (res) {
     S.live = { session: st.session, part: res.participants };
@@ -3189,8 +3212,9 @@ async function whoChange(patch) {
   renderWho();
 }
 
-function whoChip(name, guest, onRemove, disabled) {
+function whoChip(name, guest, onRemove, disabled, src) {
   const kids = [h("i", { class: "pc-dot" }), h("span", { class: "pc-name", text: name })];
+  if (src) kids.push(h("span", { class: "pc-tag", title: `Everything from ${sourceName(src)} is ${name}`, text: src === "mic" ? "mic" : "system" }));
   if (guest) kids.push(h("span", { class: "pc-tag", text: "guest" }));
   kids.push(h("button", { class: "pc-x", type: "button", disabled, title: `Take ${name} out of this meeting`, "aria-label": `Remove ${name}`, onclick: onRemove }, icon("x")));
   return h("span", { class: "pchip who" + (guest ? " guest" : ""),
@@ -3217,7 +3241,7 @@ function renderWho() {
     WHO.waiting = true;
     ensurePeople().then(() => { WHO.waiting = false; renderWho(); });
   }
-  const key = JSON.stringify([st.live, off, people, st.guests]);
+  const key = JSON.stringify([st.live, off, people, st.guests, st.pins, st.srcs]);
   if (key === WHO.key) return;
   WHO.key = key;
   const add = h("button", { class: "pchip add", type: "button", "aria-haspopup": "menu", disabled: off,
@@ -3225,13 +3249,17 @@ function renderWho() {
   icon("plus"), h("span", { text: people.length || st.guests.length ? "Add" : "Add people" }));
   add.addEventListener("click", () => ensurePeople().then(() => showAddMenu(add, () => {
     const now = whoState();
-    return addMenuItems({ profiles: now.ids, guests: now.guests }, {
+    const part = { profiles: now.ids, guests: now.guests };
+    const rows = sourceRows(now.srcs, part, now.pins, (src, t) => guarded(() => whoChange({ sources: { [src]: t } })));
+    return addMenuItems(part, {
       person: (id) => guarded(() => whoChange({ add: id })),
-      guest: (name) => guarded(() => whoChange({ add_guest: name })) });
+      guest: (name) => guarded(() => whoChange({ add_guest: name })) },
+    rows ? ["-", { header: "One person per source" }, { node: rows }] : []);
   })));
+  const srcOf = (pid, name) => Object.keys(st.pins || {}).filter((src) => (pid ? st.pins[src].profile_id === pid : !st.pins[src].profile_id && sameName(st.pins[src].name, name))).join(" ");
   WHO.chips.replaceChildren(
-    ...people.map((p) => whoChip(p.name, false, () => guarded(() => whoChange({ remove: p.id })), off)),
-    ...st.guests.map((g) => whoChip(g, true, () => guarded(() => whoChange({ remove_guest: g })), off)),
+    ...people.map((p) => whoChip(p.name, false, () => guarded(() => whoChange({ remove: p.id })), off, srcOf(p.id))),
+    ...st.guests.map((g) => whoChip(g, true, () => guarded(() => whoChange({ remove_guest: g })), off, srcOf(null, g))),
     add);
 }
 
@@ -3256,19 +3284,25 @@ function addPersonMenu(m) {
 /* One audio stream that holds only one person (a two-person call: the microphone is only me, the system audio only
    the other side). Every line of that stream is shown as that person, live and final, and live recognition skips it.
    Kept per meeting in participants.json `sources`; "Anyone" recognises voices as usual. */
-const SOURCE_NAMES = { mic: "Microphone", loopback: "System audio" };
-const sourceName = (src) => SOURCE_NAMES[src] || src;
 async function setSourcePin(m, src, target) {
   const res = await api("POST", `/api/sessions/${enc(m.info.session)}/participants`, { sources: { [src]: target } });
   m.detail.participants = res.participants;
   await refreshMeeting(m.info.session);
   toast(target ? `Every line from ${sourceName(src)} is ${res.participants.sources[src].name}` : `${sourceName(src)}: voices are recognised again`);
 }
+// {src: {name, profile_id?}} (participants.json form) -> what the API takes ({profile} | {name} | null)
+function apiPins(pins) {
+  return Object.fromEntries(Object.entries(pins).map(([src, t]) => [src, !t ? null : t.profile_id ? { profile: t.profile_id } : { name: t.name }]));
+}
 function sourcePins(m) {
-  const srcs = (m.detail.sources || []).filter((x) => SOURCE_NAMES[x]);
-  if (!srcs.length) return null;
   const part = m.detail.participants || { profiles: [], guests: [] };
-  const pins = part.sources || {};
+  return sourceRows(m.detail.sources || [], part, part.sources || {}, (src, t) => guarded(() => setSourcePin(m, src, apiPins({ [src]: t })[src])));
+}
+/* One select per audio source: "Anyone" or one person (People first those in the meeting, then guests).
+   `pick(src, target)` gets {name, profile_id?} or null. */
+function sourceRows(sources, part, pins, pick) {
+  const srcs = sources.filter((x) => SOURCE_NAMES[x]);
+  if (!srcs.length) return null;
   const rows = srcs.map((src) => {
     const pin = pins[src];
     const sel = h("select", { class: "text sp-sel", "aria-label": `Who is on ${sourceName(src)}` });
@@ -3283,9 +3317,10 @@ function sourcePins(m) {
     sel.value = !pin ? "" : pin.profile_id ? "p:" + pin.profile_id : "g:" + pin.name;
     sel.addEventListener("change", () => {
       const v = sel.value;
-      const target = !v ? null : v.startsWith("p:") ? { profile: v.slice(2) } : { name: v.slice(2) };
+      const person = v.startsWith("p:") ? personById(v.slice(2)) : null;
+      const target = !v ? null : person ? { name: person.name, profile_id: person.id } : { name: v.slice(2) };
       closeMenu();
-      guarded(() => setSourcePin(m, src, target));
+      pick(src, target);
     });
     return h("label", { class: "sp-row", title: `Everything from ${sourceName(src)} is this one person. Use it when only one person can be heard there, e.g. a call with two people` },
       h("span", { class: "sp-l", text: sourceName(src) }), sel);
