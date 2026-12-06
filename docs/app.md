@@ -121,6 +121,18 @@ SSE events: `hello`, `status`, `segment` `{session, segment}`, `revision` `{sess
 guest names and an expected speaker count, no biometric data). A *guest* is somebody in the meeting
 who has no voice profile (yet): a name only.
 
+- **One person per source** (`sources` in `participants.json`): a stream that holds only one
+  person, e.g. a two-person call where the microphone is only the user and the system audio only
+  the other side. Set in the meeting's `+ Add` menu ("One person per source": one select per
+  stream, "Anyone" = recognise voices as usual) or from "Who is this?" with the scope
+  "Everyone on <source>". `POST /api/sessions/<id>/participants` `{sources: {loopback: {profile}
+  | {name} | null}}`. The label layer (`labels._RuleIndex`) shows every line of that stream as
+  the person, live, refined and final, before the user's line corrections (which still win); the
+  live tracker skips recognition and clustering for it (`SpeakerTracker._pinned`) but still
+  stores the windows and pools an enrolled person's voice. A guest's lines count as moved, so
+  their voice is offered after the meeting like any correction. Works retroactively: setting it
+  after the meeting relabels the meeting without finalizing again.
+
 - The dock's "who" row (`#dock-who`, `renderWho` / `whoState` / `whoChange` in app.js) sits above the
   controls and is visible both before and during a recording, also at 420 px:
   `Speakers [1 2 3 4 +]` then one chip per chosen person (colour dot, name, x; guests carry a small

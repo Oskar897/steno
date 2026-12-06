@@ -957,8 +957,9 @@ class UiApp:
     def participants_set(self, session_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """Replace the lists (``profiles``, ``guests``), add or remove one person (``add``,
         ``remove``: a person id) or guest (``add_guest``, ``remove_guest``: a name) and/or set
-        the expected number of speakers; also while recording (live matching re-reads the file
-        every few seconds)."""
+        the expected number of speakers, and/or say who the one person in an audio stream is
+        (``sources``: ``{"loopback": {"profile": id} | {"name": name} | null}``, null: anybody
+        again); also while recording (live matching re-reads the file every few seconds)."""
         d = self._session_dir(session_id)
         add, remove, profiles = body.get("add"), body.get("remove"), body.get("profiles")
         guests = self._guest_list(body["guests"]) if body.get("guests") is not None else None
@@ -980,10 +981,11 @@ class UiApp:
                 clear = True
             else:
                 count = self._speaker_count(body["count"])
+        pins = self._source_pins(d, body["sources"]) if body.get("sources") is not None else None
         if (add is None and remove is None and profiles is None and count is None and not clear
-                and guests is None and add_guest is None and remove_guest is None):
+                and guests is None and add_guest is None and remove_guest is None and not pins):
             raise ApiError(400, "nothing to change: send profiles, guests, add, remove, "
-                                "add_guest, remove_guest or count")
+                                "add_guest, remove_guest, count or sources")
         if ((add is not None or add_guest is not None) and profiles is None and guests is None
                 and not participants.read(d).restricts):
             # The list was "everybody". Starting one narrows recognition to it, so the people
@@ -991,9 +993,54 @@ class UiApp:
             profiles = self._recognised_people(d)
         current = participants.update(d, profiles=profiles, add=add, remove=remove, count=count,
                                       clear_count=clear, guests=guests, add_guest=add_guest,
-                                      remove_guest=remove_guest)
+                                      remove_guest=remove_guest, sources=pins)
+        if pins:
+            for to in pins.values():
+                if to is not None:
+                    self._reassign_people(d, to)
+            current = participants.read(d)
+            self._relabelled(d, session_id)
         self.bus.publish("participants", {"session": session_id})
         return {"participants": current.to_json()}
+
+    def _source_pins(self, d: Path, value: Any) -> dict[str, dict[str, Any] | None]:
+        """``sources`` of a participants body, checked: streams of this meeting only, each one a
+        person (as in "Who is this?") or None."""
+        if not isinstance(value, dict) or not value:
+            raise ApiError(400, "sources must be an object: source -> person or null")
+        known = set(transcript.load_session_info(d).sources or ()) | {"mic", "loopback"}
+        out: dict[str, dict[str, Any] | None] = {}
+        for src, who in value.items():
+            if src not in known:
+                raise ApiError(400, f"no such audio source: {src}")
+            if who is None:
+                out[src] = None
+            elif isinstance(who, dict):
+                out[src] = self._reassign_target(who)
+            else:
+                raise ApiError(400, "a source's person is {profile: id} or {name: name}")
+        return out
+
+    def _relabelled(self, d: Path, session_id: str) -> None:
+        """Lines changed speaker without a new transcript (one-person streams): refresh the
+        offered voices (after the meeting) and the Markdown files, tell the page."""
+        from steno import ops
+
+        recording = session_id == self.recorder.active_session()
+        if not recording:
+            try:
+                ops.clean_pending(d)
+                if self.cfg.profiles.update != "off":
+                    self._store_call(lambda: ops.sync_reassigned_voices(
+                        d, self.cfg.profiles.auto_update_min_s))
+            except Exception:  # the voice is optional: the labels changed anyway
+                log.exception("Could not refresh the offered voices of %s", session_id)
+        try:
+            ops.regenerate_markdown_files(d)
+            projects.sync(d, recording=recording, docs=False)
+        except Exception:
+            log.exception("Could not update the transcript files of %s", session_id)
+        self.bus.publish("names", {"session": session_id})
 
     def _recognised_people(self, d: Path) -> list[str]:
         """Ids of the enrolled people the meeting's lines (live and final) already show."""

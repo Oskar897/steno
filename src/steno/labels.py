@@ -14,6 +14,9 @@ biometric data, plain text):
     {"v": 1, "created": "...", "segments": {"1": {"speaker_id": "S1", "name": "Speaker 1",
                                                   "conf": 0.71}}}
 
+``participants.json`` ``sources``: a stream that holds only one person (``steno.participants``):
+    every line of it is that person, after the labels above and before the corrections below
+
 ``reassign.json``  the user's corrections ("Who is this?"), applied after everything above
     {"v": 1, "rules": [
         {"speaker": "P:1a2b3c4d", "from": 83.2, "to": {"name": "Dana"}},
@@ -374,9 +377,19 @@ def bind_reassigned_name(session_dir: Path, name: str, profile_id: str, profile_
     return changed
 
 
+def source_pins(session_dir: Path) -> dict[str, dict[str, Any]]:
+    """``{source: target}`` of the streams the meeting says hold only one person."""
+    from steno import participants  # lazy: keeps this module's imports small
+
+    return participants.read(Path(session_dir)).source_map()
+
+
 def reassign_targets(session_dir: Path) -> dict[str, dict[str, Any]]:
-    """``{target id: {"name", "profile_id"?}}`` of everybody the user's corrections point at."""
+    """``{target id: {"name", "profile_id"?}}`` of everybody the user's corrections (and the
+    one-person streams) point at."""
     out: dict[str, dict[str, Any]] = {}
+    for to in source_pins(session_dir).values():
+        out[target_id(to)] = to
     for rule in read_rules(session_dir):
         out[target_id(rule["to"])] = rule["to"]
     return out
@@ -385,8 +398,10 @@ def reassign_targets(session_dir: Path) -> dict[str, dict[str, Any]]:
 class _RuleIndex:
     """The corrections of a session, ready to apply to many lines quickly."""
 
-    def __init__(self, rules: list[dict[str, Any]], ns: str):
+    def __init__(self, rules: list[dict[str, Any]], ns: str,
+                 pins: dict[str, dict[str, Any]] | None = None):
         self.ns = ns
+        self.pins = pins or {}
         self.speaker = [(i, r) for i, r in enumerate(rules) if "speaker" in r]
         lines = sorted(((r["t_start"], i, r) for i, r in enumerate(rules) if "source" in r),
                        key=lambda x: (x[0], x[1]))
@@ -395,7 +410,7 @@ class _RuleIndex:
         self._reach = max((r["t_end"] - r["t_start"] for _, _, r in lines), default=0.0)
 
     def __bool__(self) -> bool:
-        return bool(self.speaker or self._lines)
+        return bool(self.speaker or self._lines or self.pins)
 
     def _line_candidates(self, seg: Segment) -> list[tuple[int, dict[str, Any]]]:
         lo = bisect_left(self._starts, seg.t_start - self._reach - 1.0)
@@ -416,6 +431,13 @@ class _RuleIndex:
         """The target the corrections give this line (None: untouched). ``sid`` is the speaker the
         line has before them; a later rule sees the result of an earlier one."""
         hit = None
+        pin = self.pins.get(seg.source)
+        # A one-person stream: every line is that person. A line that already shows an enrolled
+        # person stays untouched; a guest (no profile) always counts as moved, so the voice of
+        # their lines can be offered after the meeting like any correction.
+        if pin is not None and (sid != target_id(pin) or not pin.get("profile_id")):
+            hit = pin
+            sid = target_id(pin)
         found = list(self.speaker) if self.ns == "live" else []
         found += [(i, r) for i, r in self._line_candidates(seg) if self._covers(r, seg)]
         for _, rule in sorted(found, key=lambda x: x[0]):
@@ -455,7 +477,7 @@ def _resolve(
     corrections gave it or None)`` for every segment."""
     session_dir = Path(session_dir)
     data = SessionLabels(session_dir).load()
-    index = _RuleIndex(read_rules(session_dir), ns)
+    index = _RuleIndex(read_rules(session_dir), ns, source_pins(session_dir))
     overlay = read_overlay(session_dir) if ns == "live" else {}
     out = []
     for seg in segments:
@@ -493,7 +515,7 @@ def resolve_segments(session_dir: Path, segments: list[Segment]) -> list[Segment
 def resolve_final(session_dir: Path, segments: list[Segment]) -> list[Segment]:
     """Lines of ``final.jsonl`` with the user's corrections applied (its own labels stay as
     finalize wrote them otherwise)."""
-    if not (Path(session_dir) / REASSIGN_NAME).is_file():
+    if not (Path(session_dir) / REASSIGN_NAME).is_file() and not source_pins(session_dir):
         return segments
     return [r[0] for r in _resolve(session_dir, segments, "final")]
 

@@ -48,7 +48,7 @@ import numpy as np
 from steno import participants, paths, profile_updates
 from steno.config import ProfilesConfig, SpeakersConfig
 from steno.integrity import IntegrityError, verify_sha256
-from steno.labels import PROFILE_PREFIX, UNKNOWN_ID, UNKNOWN_NAME, SessionLabels
+from steno.labels import PROFILE_PREFIX, UNKNOWN_ID, UNKNOWN_NAME, SessionLabels, target_id
 from steno.participants import Participants
 from steno.profiles import Profile, ProfileStore, SessionEmbeddings, SessionWindows
 from steno.windows import (
@@ -743,6 +743,7 @@ class SpeakerTracker:
         data = self.labels.load()
         taken = {str(e.get("name") or "").strip().casefold() for e in data["clusters"].values()}
         taken |= {str(n).strip().casefold() for n in data["profiles"].values()}
+        taken |= {to["name"].casefold() for _, to in part.sources}  # a one-person stream's guest
         waiting = [g for g in part.guests if g.casefold() not in taken]
         if len(waiting) != 1:
             return
@@ -757,6 +758,29 @@ class SpeakerTracker:
             return
         self.labels.set_cluster_name(free[0], waiting[0], None)
         log.info("Speaker cluster %s named after the guest %s", free[0], waiting[0])
+
+    def _pinned(self, stream: str) -> SpeakerLabel | None:
+        """The one person the meeting says ``stream`` holds (``participants.json`` ``sources``):
+        no recognition and no clustering for it, every line is that person."""
+        to = dict(self._part.sources).get(stream)
+        if to is None:
+            return None
+        pid = to.get("profile_id")
+        if pid and self.labels is not None:
+            self.labels.set_profile_name(pid, to["name"])
+        return SpeakerLabel(target_id(to), to["name"], 1.0, False)
+
+    def _pinned_label(self, stream: str, pinned: SpeakerLabel, embs: list[np.ndarray],
+                      seconds: float) -> SpeakerLabel:
+        """``pinned`` with the mean voice of the segment; an enrolled person's windows go to their
+        pool, so the meeting can still add samples to their profile (``[profiles] update``)."""
+        if pinned.speaker_id.startswith(PROFILE_PREFIX):
+            pool = self._pools.setdefault(pinned.speaker_id, _Pool([]))
+            for emb in embs:
+                pool.add(emb, seconds / len(embs))
+        self._last[stream] = pinned.speaker_id
+        emb = l2_normalize(np.mean(embs, axis=0))
+        return SpeakerLabel(pinned.speaker_id, pinned.name, pinned.conf, False, emb)
 
     def _profile_label(self, match: Match) -> SpeakerLabel:
         assert match.profile is not None
@@ -777,6 +801,9 @@ class SpeakerTracker:
             log.exception("Speaker embedding failed; inheriting previous speaker")
             return self._inherit(stream)
         self._maybe_reload()
+        pinned = self._pinned(stream)
+        if pinned is not None:
+            return self._pinned_label(stream, pinned, [emb], len(audio) / SAMPLE_RATE)
         match = self._matcher.match(emb)
         if match.accepted and match.profile is not None:
             label = self._profile_label(match)
@@ -820,10 +847,13 @@ class SpeakerTracker:
             return [TurnLabel(0.0, dur, self._inherit(stream))]
         spans = kept
         self._maybe_reload()
-        segment = self.clusterer.begin_segment()
         if self.windows is not None:
             for (a, b), emb in zip(spans, embs, strict=True):
                 self.windows.add(stream, t_start + a, t_start + b, emb)
+        pinned = self._pinned(stream)
+        if pinned is not None:
+            return [TurnLabel(0.0, dur, self._pinned_label(stream, pinned, embs, dur))]
+        segment = self.clusterer.begin_segment()
 
         # Pass 1: classify every window without changing any cluster.
         raw: list[str] = []
@@ -1008,7 +1038,7 @@ class SpeakerTracker:
             return
         from steno import labels, ops  # lazy: ops imports this module
 
-        if not (session_dir / labels.REASSIGN_NAME).is_file():
+        if not (session_dir / labels.REASSIGN_NAME).is_file() and not self._part.sources:
             return
         ops.clean_pending(session_dir)
         ops.sync_reassigned_voices(session_dir, cfg.auto_update_min_s)

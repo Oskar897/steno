@@ -403,6 +403,11 @@ h1 { margin: 0; font-family: var(--display); font-size: 14px; font-weight: 600; 
 .menu:has(.mnew) { min-width: 250px; }
 .menu .seg-count { padding: 4px 10px 8px; }
 .menu .seg-count .sc-l { display: none; }
+/* one person per audio source (the Add menu) */
+.src-pins { display: grid; gap: 6px; padding: 4px 10px 8px; }
+.sp-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.sp-l { flex: none; width: 92px; color: var(--dim); font-size: 12.5px; }
+.sp-sel { flex: 1; min-width: 0; height: 28px; font-size: 13px; }
 
 /* job progress inside a meeting */
 .mjob { margin-top: 6px; padding: 10px 12px; border-radius: var(--r-md); border: 1px solid var(--line); animation: fade-in 0.3s var(--ease); }

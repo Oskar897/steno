@@ -3244,11 +3244,53 @@ async function changePeople(m, body) {
 
 function addPersonMenu(m) {
   const part = m.detail.participants || { profiles: [], guests: [], count: null };
+  const pins = sourcePins(m);
   return addMenuItems(part, {
     person: (id) => guarded(() => changePeople(m, { add: id })),
     guest: (name) => guarded(() => changePeople(m, { add_guest: name })),
   }, ["-", { header: "Speakers expected" },
-    { node: countControl(part.count || null, (n) => guarded(() => changePeople(m, { count: n }))) }]);
+    { node: countControl(part.count || null, (n) => guarded(() => changePeople(m, { count: n }))) },
+    ...(pins ? ["-", { header: "One person per source" }, { node: pins }] : [])]);
+}
+
+/* One audio stream that holds only one person (a two-person call: the microphone is only me, the system audio only
+   the other side). Every line of that stream is shown as that person, live and final, and live recognition skips it.
+   Kept per meeting in participants.json `sources`; "Anyone" recognises voices as usual. */
+const SOURCE_NAMES = { mic: "Microphone", loopback: "System audio" };
+const sourceName = (src) => SOURCE_NAMES[src] || src;
+async function setSourcePin(m, src, target) {
+  const res = await api("POST", `/api/sessions/${enc(m.info.session)}/participants`, { sources: { [src]: target } });
+  m.detail.participants = res.participants;
+  await refreshMeeting(m.info.session);
+  toast(target ? `Every line from ${sourceName(src)} is ${res.participants.sources[src].name}` : `${sourceName(src)}: voices are recognised again`);
+}
+function sourcePins(m) {
+  const srcs = (m.detail.sources || []).filter((x) => SOURCE_NAMES[x]);
+  if (!srcs.length) return null;
+  const part = m.detail.participants || { profiles: [], guests: [] };
+  const pins = part.sources || {};
+  const rows = srcs.map((src) => {
+    const pin = pins[src];
+    const sel = h("select", { class: "text sp-sel", "aria-label": `Who is on ${sourceName(src)}` });
+    const opt = (value, text) => h("option", { value, text });
+    const opts = [opt("", "Anyone (recognise voices)")];
+    const people = [...S.people].sort((a, b) => (part.profiles.includes(b.id) - part.profiles.includes(a.id)) || a.name.localeCompare(b.name));
+    for (const p of people) opts.push(opt("p:" + p.id, p.name));
+    const guests = [...(part.guests || [])];
+    if (pin && !pin.profile_id && !guests.some((g) => sameName(g, pin.name))) guests.push(pin.name);
+    for (const g of guests) if (!S.people.some((p) => sameName(p.name, g))) opts.push(opt("g:" + g, `${g} (guest)`));
+    sel.append(...opts);
+    sel.value = !pin ? "" : pin.profile_id ? "p:" + pin.profile_id : "g:" + pin.name;
+    sel.addEventListener("change", () => {
+      const v = sel.value;
+      const target = !v ? null : v.startsWith("p:") ? { profile: v.slice(2) } : { name: v.slice(2) };
+      closeMenu();
+      guarded(() => setSourcePin(m, src, target));
+    });
+    return h("label", { class: "sp-row", title: `Everything from ${sourceName(src)} is this one person. Use it when only one person can be heard there, e.g. a call with two people` },
+      h("span", { class: "sp-l", text: sourceName(src) }), sel);
+  });
+  return h("div", { class: "src-pins" }, ...rows);
 }
 
 // ---------------------------------------------------------------- who is this? (reassign speakers)
@@ -3271,6 +3313,8 @@ async function openReassign(m, anchor, seg, firstScope) {
   const options = [["all", `All lines of ${name}`, plural(group.length)]];
   if (later < group.length && later > 1) options.push(["from", "From this line on", plural(later)]);
   options.push(["line", "This line only", ""]);
+  if (SOURCE_NAMES[seg.source] && (m.detail.sources || []).length > 1)
+    options.push(["source", `Everyone on ${sourceName(seg.source)}`, "now and later"]);
   if (!options.some((o) => o[0] === scope)) scope = "all";
   const remember = h("input", { type: "checkbox" });
   const rememberRow = h("label", { class: "ra-rem", title: "Also store a voice profile on this computer so future meetings recognise this person. Without it the voice can be saved after the meeting." },
@@ -3285,6 +3329,10 @@ async function openReassign(m, anchor, seg, firstScope) {
 
   const send = async (target) => {
     let res;
+    if (scope === "source") {  // the whole stream is this one person (participants.json `sources`)
+      await guarded(() => setSourcePin(m, seg.source, target));
+      return;
+    }
     if (remember.checked && rememberable && scope === "all") {  // as before: name the speaker and learn the voice
       const who = target.name || (personById(target.profile) || {}).name;
       const body = { speaker: seg.speaker_id, name: who, save_profile: true };

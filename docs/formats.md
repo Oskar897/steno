@@ -494,6 +494,13 @@ An `"excluded": ["9c0d1e2f"]` key is written only when somebody was let go after
 ("Who is this?", see `reassign.json`): those people are never matched in this meeting, whatever the
 lists say, until they are put back in the list.
 
+A `"sources"` key is written only when a stream holds exactly one person (a two-person call:
+the microphone is only one person, the system audio only the other):
+`{"loopback": {"name": "Dana"}, "mic": {"name": "Bob", "profile_id": "1a2b3c4d"}}`. Keys are
+source names (`mic`, `loopback`), values a name (1-60 characters, as for guests) and optionally
+the person's profile id. Every line of that stream is shown as that person (live and final);
+corrections in `reassign.json` still win. Removing the key means "recognise voices" again.
+
 - `profiles`: voice profile ids (8 hex characters, the id of `profiles/<id>.bin`, up to 50).
   Names come from the profile store / `speakers.json`, never from this file.
 - `guests`: names of people who are in the meeting but have no voice profile (up to 20, each
