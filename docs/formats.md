@@ -11,6 +11,7 @@ system) can consume Steno output without importing Steno.
   transcript.md        # human-readable mirror, shows the best (refined) text, see revisions.jsonl
   revisions.jsonl      # optional, append-only: better text for lines of transcript.jsonl
   session.json         # metadata: started_at, ended_at, model, sources, stream_origins
+                       # (+ recovered: when an interrupted meeting was recovered)
   cursors/<consumer>.json   # read position per consumer, e.g. "claude"
   speakers.json        # speaker label layer: cluster/profile id -> display name
   participants.json    # optional: who is in the meeting (profile ids, guest names, expected speaker count)

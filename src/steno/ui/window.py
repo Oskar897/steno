@@ -554,6 +554,7 @@ def run_app(cfg: Config, *, debug: bool = False) -> int:
     app = UiApp(cfg)
     server = UiServer(app)
     server.start()
+    app.start_recovery()  # meetings a crash left unfinished
     set_app_id()
     icon = app_icon()
     bridge = Bridge()

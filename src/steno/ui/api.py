@@ -257,6 +257,39 @@ class UiApp:
         except (JobBusy, ApiError) as exc:
             log.warning("automatic jobs after the recording skipped: %s", exc)
 
+    def start_recovery(self) -> threading.Thread:
+        """Recover interrupted meetings in the background (called once when the app starts)."""
+        t = threading.Thread(target=self.recover_interrupted, name="ui-recover", daemon=True)
+        t.start()
+        return t
+
+    def recover_interrupted(self) -> list[str]:
+        """Meetings whose recording never stopped (the computer died, the app was killed): repair
+        their audio and mark them finished (``steno.recover``), copy them into their meeting
+        folders, then run the after-recording chain from Settings (finalize, clean-up, summary,
+        to-do) for the latest one, as a normal Stop would have. Returns the session ids."""
+        from steno import recover
+
+        done: list[str] = []
+        for d in recover.interrupted_sessions(active=self.recorder.active_session()):
+            try:
+                recover.recover_session(d)
+            except Exception:
+                log.exception("Could not recover the interrupted meeting %s", d.name)
+                continue
+            done.append(d.name)
+            try:
+                projects.sync(d, recording=False, docs=False)
+            except Exception:
+                log.exception("Could not update the meeting folder of %s", d.name)
+        if not done:
+            return done
+        self.bus.publish("sessions", {})
+        self.bus.publish("projects", {"session": done[-1]})
+        latest = self._session_dir(done[-1])
+        self._after_recording(done[-1], any(latest.glob("audio-*.flac")))
+        return done
+
     @staticmethod
     def _auto_runner(base: dict[str, Runner]) -> Runner:
         """Run ``params["steps"]`` one after the other; a failing step does not stop the rest."""

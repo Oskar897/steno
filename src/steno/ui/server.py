@@ -409,6 +409,7 @@ def run_ui(cfg: Config, *, port: int = 0, open_browser: bool = True) -> int:
         print(f"error: cannot listen on 127.0.0.1:{port}: {exc}", file=sys.stderr)
         return 1
     print(f"Steno UI: {server.url}", flush=True)
+    app.start_recovery()  # meetings a crash left unfinished
     print("Open that address (it carries a private access token). Ctrl+C to quit.",
           file=sys.stderr, flush=True)
     if open_browser:

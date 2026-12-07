@@ -115,6 +115,21 @@ SSE events: `hello`, `status`, `segment` `{session, segment}`, `revision` `{sess
 - Pressing Record clears the recorder's session id until the new one exists, and the page only
   opens a session that is recording and differs from the previous one.
 
+## Interrupted meetings (crash recovery)
+
+`src/steno/recover.py`. A recording that never stopped (the computer died, the app was killed)
+keeps its transcript lines, revisions and window embeddings, but `session.json` has no `ended_at`
+and the kept `audio-*.flac` files have no final header (no length: seeking fails and
+`soundfile.read`, which finalize uses, cannot load them). When the app starts
+(`UiApp.start_recovery`, a background thread) every session without `ended_at` that is not being
+recorded and has had no file written for 2 minutes (another process may still be recording) is
+recovered: each torn FLAC is copied frame by frame (4096 samples a read, so at most that much of
+the torn end is lost) into a complete file that replaces the old one only after it decodes to the
+same number of samples; then `ended_at` = start + the later of the last line's end and the audio
+length, plus `recovered` (when). The meeting folders are updated, and the after-recording chain
+from Settings (finalize, clean-up, summary, to-do) runs for the latest recovered meeting, as a
+normal Stop would have.
+
 ## Participants (who is in the meeting)
 
 `src/steno/participants.py`, file format in [formats](formats.md) (`participants.json`: profile ids,
